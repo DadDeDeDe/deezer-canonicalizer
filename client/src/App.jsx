@@ -239,12 +239,14 @@ export default function App() {
     (activePlaylist.status === 'scanning' ||
       (liveProgress && liveProgress.playlistId === activePlaylist.id && liveProgress.status === 'scanning'));
 
-  const scanProcessed =
-    liveProgress?.playlistId === activePlaylist?.id
-      ? liveProgress.processed ?? tracks.length
-      : activePlaylist?.processed_count ?? tracks.length;
+  const isMatchingProgress = Boolean(
+    liveProgress && activePlaylist && liveProgress.playlistId === activePlaylist.id
+  );
+  const scanProcessed = isMatchingProgress
+    ? liveProgress.processed ?? tracks.length
+    : activePlaylist?.processed_count ?? tracks.length;
   const scanTotal =
-    liveProgress?.playlistId === activePlaylist?.id && liveProgress.total
+    isMatchingProgress && liveProgress.total
       ? liveProgress.total
       : activePlaylist?.scan_limit || activePlaylist?.total_tracks || tracks.length;
   const progressPct = scanTotal > 0 ? Math.min(100, Math.round((scanProcessed / scanTotal) * 100)) : 0;
