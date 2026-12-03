@@ -345,7 +345,9 @@ export async function rerunAiOnPlaylist(playlistId) {
 
   const tracks = getPlaylistTracks(playlistId);
   const candidatesForAi = tracks.filter(
-    (t) => t.bucket !== 'already_canonical' || t.candidates.length > 1
+    (t) =>
+      !t.userOverridden &&
+      (t.bucket !== 'already_canonical' || (!t.current?.mb && t.candidates.length > 1))
   );
 
   const jobState = {
@@ -354,24 +356,52 @@ export async function rerunAiOnPlaylist(playlistId) {
     processed: 0,
     total: candidatesForAi.length,
     cacheHits: 0,
-    currentLabel: `AI review (${cfg.provider})...`,
+    currentLabel: `AI (${cfg.provider}) reviewing ${candidatesForAi.length} tracks...`,
   };
   activeJobs.set(String(playlistId), jobState);
+  updatePlaylistStatus(playlistId, 'scanning', tracks.length, null);
+
+  emitProgress(playlistId, {
+    type: 'started',
+    status: 'scanning',
+    processed: 0,
+    total: candidatesForAi.length,
+    message: `AI (${cfg.provider}) reviewing ${candidatesForAi.length} non-trivial tracks (preserving your manual edits)...`,
+  });
 
   (async () => {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     try {
       for (let i = 0; i < candidatesForAi.length; i += AI_BATCH_SIZE) {
         if (jobState.paused) break;
         const slice = candidatesForAi.slice(i, i + AI_BATCH_SIZE);
         await flushAiBatch(playlistId, [...slice], jobState);
         jobState.processed = Math.min(candidatesForAi.length, i + slice.length);
+        emitProgress(playlistId, {
+          type: 'ai_batch',
+          status: 'scanning',
+          processed: jobState.processed,
+          total: candidatesForAi.length,
+          message: `AI (${cfg.provider}) reviewed ${jobState.processed} / ${candidatesForAi.length} tracks...`,
+        });
+        if (i + AI_BATCH_SIZE < candidatesForAi.length) {
+          await sleep(1200);
+        }
       }
+      updatePlaylistStatus(playlistId, 'completed', tracks.length, null);
       emitProgress(playlistId, {
         type: 'completed',
         status: 'completed',
         processed: tracks.length,
         total: tracks.length,
-        message: `AI (${cfg.provider}) reviewed ${candidatesForAi.length} tracks!`,
+        message: `AI (${cfg.provider}) finished reviewing ${candidatesForAi.length} tracks!`,
+      });
+    } catch (err) {
+      updatePlaylistStatus(playlistId, 'error', tracks.length, err.message);
+      emitProgress(playlistId, {
+        type: 'error',
+        status: 'error',
+        message: err.message,
       });
     } finally {
       activeJobs.delete(String(playlistId));

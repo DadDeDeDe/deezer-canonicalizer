@@ -402,6 +402,19 @@ export function analyzeTrackHeuristic(fullTrack, candidates, mbArtist) {
     .join(', ');
 
   if (!best.isCurrent && bestFlags.isStudioAlbum) {
+    // Pre-release single -> clean original studio album = auto_swap per user rule!
+    if (currentFlags.isSingleOrEp && !bestFlags.isRemaster && !bestFlags.isDeluxe) {
+      return {
+        bucket: 'auto_swap',
+        confidence: 'high',
+        recommended: best,
+        current: currentCand,
+        reason: `Pre-release single "${currentCand.album.title}" → full studio album "${best.album.title}" (${effectiveDate(best)}).`,
+        candidates: allSorted,
+        needsAi: sortedCompatible.length > 2,
+      };
+    }
+
     return {
       bucket: 'needs_review',
       confidence: 'medium',
@@ -413,8 +426,17 @@ export function analyzeTrackHeuristic(fullTrack, candidates, mbArtist) {
     };
   }
 
+  // Only flag for review if another distinct non-compilation studio/soundtrack album exists to choose from!
+  const otherStudioAlternatives = sortedCompatible.filter(
+    (c) =>
+      !c.isCurrent &&
+      c.album.id !== currentCand.album.id &&
+      (c.flags.isStudioAlbum || c.flags.isSoundtrack) &&
+      normalizeName(c.album.title) !== normalizeName(currentCand.album.title)
+  );
+
   if (
-    sortedCompatible.length > 1 &&
+    otherStudioAlternatives.length > 0 &&
     (currentFlags.isRemaster || currentFlags.isDeluxe || currentFlags.isSoundtrack)
   ) {
     return {
@@ -422,7 +444,7 @@ export function analyzeTrackHeuristic(fullTrack, candidates, mbArtist) {
       confidence: 'low',
       recommended: currentCand,
       current: currentCand,
-      reason: `Currently on ${currentNuance} "${currentCand.album.title}". Multiple Deezer releases exist — pick your preferred cover art.`,
+      reason: `Currently on ${currentNuance} "${currentCand.album.title}". Other studio editions exist — pick your preferred cover art.`,
       candidates: allSorted,
       needsAi: true,
     };
@@ -433,8 +455,8 @@ export function analyzeTrackHeuristic(fullTrack, candidates, mbArtist) {
     confidence: 'medium',
     recommended: currentCand,
     current: currentCand,
-    reason: `Keeping "${currentCand.album.title}" (${currentNuance || 'standard release'}, ${effectiveDate(currentCand)}); no cleaner original album found.`,
+    reason: `Keeping "${currentCand.album.title}" (${currentNuance || 'best available studio release'}, ${effectiveDate(currentCand)}); no cleaner original album on Deezer.`,
     candidates: allSorted,
-    needsAi: hasMultipleAlbums,
+    needsAi: false,
   };
 }

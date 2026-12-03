@@ -31,14 +31,24 @@ const SYSTEM_PROMPT = `You are a music discography expert helping clean up a use
 For each track in the JSON array, examine the current Deezer release and the available Deezer candidate releases (plus MusicBrainz discography context when present).
 
 User rules (FOLLOW STRICTLY):
-1. Goal: Restore songs linked to compilations ("Greatest Hits", "Best Of", Various Artists, punk/rock compilations like "Punk-O-Rama", or untitled career anthologies like Bob Marley's "Legend" or CCR's "Chronicle") back to their CANONICAL ORIGINAL STUDIO ALBUM available in the candidate list.
-2. NEVER pick a candidate that changes the actual recording version (e.g., do NOT swap a Studio track to Live/Acoustic/Remix/Karaoke, and preserve deliberate re-recordings like "Taylor's Version").
-3. Bucket rules:
-   - "already_canonical": Current track is already on its original standard studio album (or original non-album single with no better studio album).
-   - "auto_swap": Current track is unmistakably on a compilation/Greatest Hits/anthology AND the standard original studio album is in the candidate list with high confidence.
-   - "needs_review": Use this whenever the choice involves a Remaster, Deluxe/Anniversary edition, Movie/TV Soundtrack vs. studio album, Pre-release Single vs. studio album, or any ambiguity where the user should pick their preferred cover art.
-   - "no_match_found": Current track is on a compilation, and NO original studio release exists in the candidate list.
-4. You MUST set chosen_candidate_index to an integer index from that track's candidates array (never invent an album not in candidates).
+1. Goal: Restore songs linked to compilations ("Greatest Hits", "Best Of", Various Artists, magazine/label compilations like "Kerrang! Anthems" or "Punk-O-Rama", streaming-era themed compilations like "Artist for the Oregon Trail Generation", or career anthologies like Bob Marley's "Legend" or CCR's "Chronicle") OR pre-release singles back to their CANONICAL ORIGINAL STUDIO ALBUM available in the candidate list.
+2. NEVER pick a streaming compilation, themed playlist-album, or "Best Of" as a canonical studio album.
+3. NEVER pick a candidate that changes the actual recording version (e.g., do NOT swap a Studio track to Live/Acoustic/Remix/Karaoke, and preserve deliberate re-recordings like "Taylor's Version").
+4. Bucket rules:
+   - "already_canonical": Use this when:
+     (a) The current track is already on its original standard studio album (or original non-album single with no studio album in candidates), OR
+     (b) The current track is ALREADY on the best available studio release on Deezer (even if it is a Remaster or Deluxe edition, when NO cleaner non-remaster/non-deluxe original studio album exists in the candidate list — e.g., if the only other candidates are compilations or duplicate remasters, choose the current track and mark "already_canonical"!).
+   - "auto_swap": Use this when:
+     (a) The current track is unmistakably on a compilation/Greatest Hits/anthology/themed collection AND the standard original studio album is in the candidate list with high confidence, OR
+     (b) The current track is on a pre-release Single/EP AND the standard full studio album it belongs to is in the candidate list with high confidence.
+   - "needs_review": Use this ONLY when a real user preference choice exists between two distinct valid studio/soundtrack releases in the candidate list:
+     (a) Currently on a compilation, and the ONLY available studio album in candidates is a Remaster or Deluxe/Anniversary edition (user prefers to approve remaster/deluxe cover art manually).
+     (b) Currently on a Remaster or Deluxe edition, AND a distinct non-remaster/standard edition of the same album ALSO exists in candidates.
+     (c) Movie/TV Soundtrack vs. studio album ambiguity.
+     (d) Song appears on two different studio albums (e.g., an earlier recording vs. a later album re-recording like Green Day's "Welcome to Paradise" on "Kerplunk!" vs "Dookie").
+     (e) Genuine low confidence or ambiguity.
+   - "no_match_found": Current track is on a compilation, and NO original studio release (not even a remaster/deluxe of it) exists in the candidate list.
+5. You MUST set chosen_candidate_index to an integer index from that track's candidates array (never invent an album not in candidates). If bucket is "already_canonical" or "no_match_found", chosen_candidate_index MUST be the index where is_current is true.
 
 Respond ONLY with valid JSON matching this exact structure:
 {
@@ -61,7 +71,7 @@ function buildCacheKey(item, provider, model) {
     candidates: item.candidates.slice(0, 8).map((c) => `${c.trackId}:${c.album.id}:${c.album.title}`),
   };
   const hash = crypto.createHash('sha1').update(JSON.stringify(sig)).digest('hex');
-  return `ai:v1:${provider}:${model}:${hash}`;
+  return `ai:v2:${provider}:${model}:${hash}`;
 }
 
 function buildCompactItem(item) {
@@ -109,27 +119,36 @@ function extractJsonObject(text) {
   return JSON.parse(cleaned.slice(start, end + 1));
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 async function callGemini(apiKey, model, payloadText) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-      contents: [{ role: 'user', parts: [{ text: payloadText }] }],
-      generationConfig: {
-        temperature: 0.1,
-        responseMimeType: 'application/json',
-      },
-    }),
-  });
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Gemini API ${res.status}: ${errText.slice(0, 300)}`);
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+        contents: [{ role: 'user', parts: [{ text: payloadText }] }],
+        generationConfig: {
+          temperature: 0.1,
+          responseMimeType: 'application/json',
+        },
+      }),
+    });
+    if ((res.status === 429 || res.status === 503) && attempt < 3) {
+      await sleep(attempt * 4500);
+      continue;
+    }
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`Gemini API ${res.status}: ${errText.slice(0, 300)}`);
+    }
+    const data = await res.json();
+    const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    return extractJsonObject(text);
   }
-  const data = await res.json();
-  const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-  return extractJsonObject(text);
+  throw new Error('Gemini API rate-limited after retries');
 }
 
 async function callOpenAI(apiKey, model, payloadText) {
