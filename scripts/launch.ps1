@@ -7,11 +7,11 @@ $ErrorActionPreference = 'SilentlyContinue'
 $ProjectDir = Split-Path -Parent $PSScriptRoot
 $Port = 3456
 $Url = "http://localhost:$Port"
-$HealthUrl = "$Url/api/health"
+$HealthUrl = "http://127.0.0.1:$Port/api/health"
 
 function Test-ServerReady {
   try {
-    $res = Invoke-RestMethod -Uri $HealthUrl -TimeoutSec 2
+    $res = Invoke-RestMethod -Uri $HealthUrl -UseBasicParsing -TimeoutSec 2
     return [bool]$res.ok
   } catch {
     return $false
