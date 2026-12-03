@@ -508,15 +508,25 @@ export default function App() {
                     <>
                       <button
                         className="btn btn-green btn-sm"
+                        disabled={isScanning}
                         onClick={() => handleBulk(activeTab, 'recommended')}
-                        title="Accept all suggested album covers in this tab"
+                        title={
+                          isScanning
+                            ? 'Available once the scan finishes'
+                            : 'Accept all suggested album covers in this tab'
+                        }
                       >
                         <CheckCheck size={14} /> Accept All Suggested
                       </button>
                       <button
                         className="btn btn-secondary btn-sm"
+                        disabled={isScanning}
                         onClick={() => handleBulk(activeTab, 'original')}
-                        title="Keep original playlist covers for all tracks in this tab"
+                        title={
+                          isScanning
+                            ? 'Available once the scan finishes'
+                            : 'Keep original playlist covers for all tracks in this tab'
+                        }
                       >
                         <RotateCcw size={13} /> Revert Tab
                       </button>
