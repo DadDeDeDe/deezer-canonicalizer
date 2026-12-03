@@ -17,6 +17,7 @@ import { api } from './api.js';
 import TrackRow from './components/TrackRow.jsx';
 import ExportModal from './components/ExportModal.jsx';
 import SettingsModal from './components/SettingsModal.jsx';
+import CoverLightbox from './components/CoverLightbox.jsx';
 
 export default function App() {
   const [playlists, setPlaylists] = useState([]);
@@ -37,6 +38,7 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [showExport, setShowExport] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [lightbox, setLightbox] = useState(null);
 
   const selectedIdRef = useRef(selectedId);
   selectedIdRef.current = selectedId;
@@ -564,6 +566,7 @@ export default function App() {
                     key={`${track.playlistId}-${track.position}`}
                     track={track}
                     onSelectCandidate={handleSelectCandidate}
+                    onZoomCover={setLightbox}
                   />
                 ))
               )}
@@ -585,6 +588,10 @@ export default function App() {
           onClose={() => setShowSettings(false)}
           onSaved={(ai) => setAiStatus(ai)}
         />
+      )}
+
+      {lightbox && (
+        <CoverLightbox lightbox={lightbox} onClose={() => setLightbox(null)} />
       )}
     </div>
   );

@@ -7,6 +7,7 @@ import {
   ExternalLink,
   RotateCcw,
   Sparkles,
+  ZoomIn,
 } from 'lucide-react';
 
 function getYear(cand) {
@@ -44,7 +45,7 @@ const BUCKET_META = {
   no_match_found: { label: 'No Match', cls: 'badge-gray' },
 };
 
-export default function TrackRow({ track, onSelectCandidate }) {
+export default function TrackRow({ track, onSelectCandidate, onZoomCover }) {
   const [expanded, setExpanded] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -53,6 +54,17 @@ export default function TrackRow({ track, onSelectCandidate }) {
   const targetPreview = isSwapped ? track.selected : track.recommended;
   const showDiffPair = isSwapped || hasRecommendedDiff;
   const bucketBadge = BUCKET_META[track.bucket] || BUCKET_META.already_canonical;
+
+  function openZoom(primaryCand, primaryLabel, secondaryCand = null, secondaryLabel = '') {
+    if (!onZoomCover || !primaryCand) return;
+    onZoomCover({
+      trackTitle: track.trackTitle,
+      artistName: track.artistName,
+      primary: { ...primaryCand, label: primaryLabel },
+      secondary: secondaryCand ? { ...secondaryCand, label: secondaryLabel } : null,
+      compareInitial: false,
+    });
+  }
 
   async function pick(trackId) {
     setSaving(true);
@@ -87,12 +99,29 @@ export default function TrackRow({ track, onSelectCandidate }) {
 
         <div className="art-diff">
           <div className={`album-pill ${isSwapped ? 'dimmed' : ''}`}>
-            <img
-              className="album-cover"
-              src={track.current?.album?.coverMedium || ''}
-              alt={track.current?.album?.title}
-              loading="lazy"
-            />
+            <button
+              type="button"
+              className="cover-zoom-btn"
+              title="Click to enlarge album art"
+              onClick={() =>
+                openZoom(
+                  track.current,
+                  isSwapped ? 'Original in Playlist' : 'Current Cover',
+                  showDiffPair ? targetPreview : null,
+                  isSwapped ? 'Selected Replacement' : 'Suggested Cover'
+                )
+              }
+            >
+              <img
+                className="album-cover"
+                src={track.current?.album?.coverMedium || ''}
+                alt={track.current?.album?.title}
+                loading="lazy"
+              />
+              <span className="cover-zoom-overlay">
+                <ZoomIn size={16} />
+              </span>
+            </button>
             <div className="album-info">
               <div className="album-label">{isSwapped ? 'Original in Playlist' : 'Current Cover'}</div>
               <div className="album-title" title={track.current?.album?.title}>
@@ -109,12 +138,29 @@ export default function TrackRow({ track, onSelectCandidate }) {
             <>
               <ArrowRight size={18} className="diff-arrow" />
               <div className={`album-pill ${isSwapped ? 'target' : ''}`}>
-                <img
-                  className="album-cover"
-                  src={targetPreview?.album?.coverMedium || ''}
-                  alt={targetPreview?.album?.title}
-                  loading="lazy"
-                />
+                <button
+                  type="button"
+                  className="cover-zoom-btn"
+                  title="Click to enlarge album art"
+                  onClick={() =>
+                    openZoom(
+                      targetPreview,
+                      isSwapped ? 'Selected Replacement' : 'Suggested Cover',
+                      track.current,
+                      'Original in Playlist'
+                    )
+                  }
+                >
+                  <img
+                    className="album-cover"
+                    src={targetPreview?.album?.coverMedium || ''}
+                    alt={targetPreview?.album?.title}
+                    loading="lazy"
+                  />
+                  <span className="cover-zoom-overlay">
+                    <ZoomIn size={16} />
+                  </span>
+                </button>
                 <div className="album-info">
                   <div className="album-label">
                     {isSwapped ? 'Selected Replacement' : 'Suggested Cover'}
@@ -201,6 +247,22 @@ export default function TrackRow({ track, onSelectCandidate }) {
                       alt={cand.album.title}
                       loading="lazy"
                     />
+                    <button
+                      type="button"
+                      className="cover-card-zoom"
+                      title="Enlarge cover art"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openZoom(
+                          cand,
+                          cand.isCurrent ? 'In Playlist' : 'Candidate Release',
+                          !cand.isCurrent ? track.current : null,
+                          'Original in Playlist'
+                        );
+                      }}
+                    >
+                      <ZoomIn size={13} />
+                    </button>
                     {isSelected && (
                       <span className="cover-card-check">
                         <Check size={11} /> Selected
