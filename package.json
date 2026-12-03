@@ -1,0 +1,14 @@
+{
+  "name": "deezer-canonicalizer",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Scan Deezer playlists and restore tracks to their canonical original album releases.",
+  "scripts": {
+    "start": "node server/index.mjs",
+    "build": "npm --prefix client run build",
+    "dev:server": "node --watch server/index.mjs",
+    "dev:client": "npm --prefix client run dev",
+    "phase0": "node scripts/phase0-spike.mjs"
+  }
+}
