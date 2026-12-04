@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Columns2, ExternalLink, Maximize2, X } from 'lucide-react';
+import { Columns2, ExternalLink, Loader2, Maximize2, Play, Square, X } from 'lucide-react';
 
 export function getHighResCover(album) {
   const src = album?.coverBig || album?.coverMedium || '';
@@ -13,7 +13,7 @@ function getYear(cand) {
   return m ? m[1] : '—';
 }
 
-export default function CoverLightbox({ lightbox, onClose }) {
+export default function CoverLightbox({ lightbox, audioState, onTogglePreview, onClose }) {
   const [compareMode, setCompareMode] = useState(Boolean(lightbox?.compareInitial));
 
   useEffect(() => {
@@ -36,6 +36,13 @@ export default function CoverLightbox({ lightbox, onClose }) {
   function renderPanel(cand, label) {
     const hiRes = getHighResCover(cand.album);
     const fallback = cand.album?.coverBig || cand.album?.coverMedium || '';
+    const idStr = String(cand.trackId || '');
+    const isThisAudio = audioState?.trackId === idStr;
+    const isPlaying = isThisAudio && audioState?.status === 'playing';
+    const isLoading = isThisAudio && audioState?.status === 'loading';
+    const isError = isThisAudio && audioState?.status === 'error';
+    const canPreview = Boolean(onTogglePreview && cand.trackId && !cand.isNegativeId);
+
     return (
       <div className="lightbox-panel">
         {label && <div className="lightbox-label">{label}</div>}
@@ -72,6 +79,42 @@ export default function CoverLightbox({ lightbox, onClose }) {
               </>
             )}
           </div>
+          {canPreview && (
+            <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 5 }}>
+              <button
+                type="button"
+                className={`btn btn-sm ${isPlaying ? 'btn-primary' : 'btn-secondary'}`}
+                onClick={() => onTogglePreview(cand.trackId)}
+              >
+                {isLoading ? (
+                  <>
+                    <Loader2 size={13} className="spin" /> Loading Preview...
+                  </>
+                ) : isPlaying ? (
+                  <>
+                    <Square size={11} fill="currentColor" /> Stop 30s Preview
+                  </>
+                ) : (
+                  <>
+                    <Play size={12} fill="currentColor" /> Preview 30s Clip
+                  </>
+                )}
+              </button>
+              {isPlaying && (
+                <div className="preview-progress-bar" style={{ width: 170 }}>
+                  <div
+                    className="preview-progress-fill"
+                    style={{ width: `${Math.round((audioState.progress || 0) * 100)}%` }}
+                  />
+                </div>
+              )}
+              {isError && (
+                <span style={{ fontSize: 11, color: '#fca5a5' }}>
+                  {audioState.error || 'No 30s preview available'}
+                </span>
+              )}
+            </div>
+          )}
         </div>
       </div>
     );

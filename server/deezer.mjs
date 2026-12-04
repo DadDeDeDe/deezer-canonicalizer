@@ -133,6 +133,51 @@ export async function hydrateTrack(trackId) {
   return deezerGet(`/track/${trackId}`);
 }
 
+// Short-lived in-memory cache for signed Deezer 30s preview URLs (tokens expire ~15 min)
+const previewUrlCache = new Map();
+const PREVIEW_TTL_MS = 5 * 60 * 1000;
+const PREVIEW_MISS_TTL_MS = 60 * 1000;
+
+export async function fetchFreshTrackPreview(trackId) {
+  const idStr = String(trackId || '').trim();
+  const numId = Number(idStr);
+  if (!idStr || !Number.isFinite(numId) || numId <= 0) {
+    return { available: false, previewUrl: '', reason: 'Track ID is deleted or unavailable on Deezer.' };
+  }
+
+  const cached = previewUrlCache.get(idStr);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.value;
+  }
+
+  const { data } = await deezerGet(`/track/${idStr}`, { bypassCache: true });
+  if (!data || data.error) {
+    const val = {
+      available: false,
+      previewUrl: '',
+      reason: data?.error?.message || 'Preview not available for this track.',
+    };
+    previewUrlCache.set(idStr, { value: val, expiresAt: Date.now() + PREVIEW_MISS_TTL_MS });
+    return val;
+  }
+
+  const previewUrl = typeof data.preview === 'string' ? data.preview.trim() : '';
+  const val = {
+    available: Boolean(previewUrl),
+    previewUrl,
+    duration: data.duration || 0,
+    title: data.title || '',
+    albumTitle: data.album?.title || '',
+    reason: previewUrl ? '' : 'Deezer does not provide a 30s preview for this release.',
+  };
+
+  previewUrlCache.set(idStr, {
+    value: val,
+    expiresAt: Date.now() + (previewUrl ? PREVIEW_TTL_MS : PREVIEW_MISS_TTL_MS),
+  });
+  return val;
+}
+
 export async function hydrateAlbum(albumId) {
   return deezerGet(`/album/${albumId}`);
 }

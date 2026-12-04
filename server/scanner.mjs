@@ -14,8 +14,9 @@ import {
   resolvePlaylistId,
 } from './deezer.mjs';
 import { getArtistReleaseGroups } from './musicbrainz.mjs';
-import { analyzeTrackHeuristic, findDeezerCandidates } from './matcher.mjs';
-import { getActiveAiConfig, resolveBatchWithAi } from './ai-resolver.mjs';
+import { analyzeTrackHeuristic, findDeezerCandidates, triageEnrichedCandidates } from './matcher.mjs';
+import { getActiveAiConfig, lookupCachedAiDecision, resolveBatchWithAi } from './ai-resolver.mjs';
+import { getActiveRules } from './rules.mjs';
 
 export const scanEvents = new EventEmitter();
 scanEvents.setMaxListeners(50);
@@ -61,7 +62,8 @@ async function flushAiBatch(playlistId, batchQueue, jobState) {
   });
 
   try {
-    const aiResults = await resolveBatchWithAi(batch);
+    const rules = getActiveRules();
+    const aiResults = await resolveBatchWithAi(batch, rules);
     for (const item of batch) {
       const dec = aiResults.get(item.position);
       if (!dec) continue;
@@ -249,7 +251,8 @@ async function runScanLoop(playlistData, donePositions, jobState) {
       const { candidates, cacheHits: cHits } = await findDeezerCandidates(fullTrack, fullAlbum, mbArtist);
       jobState.cacheHits += cHits;
 
-      const analysis = analyzeTrackHeuristic(fullTrack, candidates, mbArtist);
+      const rules = getActiveRules();
+      const analysis = analyzeTrackHeuristic(fullTrack, candidates, mbArtist, rules);
 
       let recTrack = analysis.recommended;
       if (recTrack.trackId !== String(fullTrack.id)) {
@@ -354,6 +357,9 @@ export async function rerunAiOnPlaylist(playlistId) {
       !t.userOverridden &&
       (t.bucket !== 'already_canonical' ||
         t.current?.readable === false ||
+        t.current?.flags?.isRemaster ||
+        t.current?.flags?.isDeluxe ||
+        t.current?.flags?.isSoundtrack ||
         (!t.current?.mb && t.candidates.length > 1))
   );
 
@@ -416,4 +422,89 @@ export async function rerunAiOnPlaylist(playlistId) {
   })();
 
   return { queued: candidatesForAi.length, provider: cfg.provider, model: cfg.model };
+}
+
+/**
+ * Instantly re-apply current Settings rules to an already-scanned playlist (zero external API calls).
+ * Preserves all manually overridden (userOverridden) and excluded tracks.
+ */
+export function reapplyRulesToPlaylist(playlistId) {
+  const playlist = getPlaylist(playlistId);
+  if (!playlist) throw new Error('Playlist not found.');
+  if (activeJobs.has(String(playlistId))) {
+    throw new Error('Wait for the active scan to finish before re-applying rules.');
+  }
+
+  const rules = getActiveRules();
+  const tracks = getPlaylistTracks(playlistId);
+  let updated = 0;
+  let preservedOverrides = 0;
+  let aiCacheReused = 0;
+
+  for (const t of tracks) {
+    if (t.userOverridden) {
+      preservedOverrides++;
+      continue;
+    }
+
+    const candidates = Array.isArray(t.candidates) && t.candidates.length > 0 ? t.candidates : [t.current];
+    const analysis = triageEnrichedCandidates(candidates, rules);
+
+    let bucket = analysis.bucket;
+    let confidence = analysis.confidence;
+    let reason = analysis.reason;
+    let recommended = analysis.recommended;
+    let resolverSource = 'heuristic+mb';
+
+    // If an AI decision is already cached for these exact rules, reuse it for free
+    const cachedAi = lookupCachedAiDecision(
+      {
+        artistName: t.artistName,
+        trackTitle: t.trackTitle,
+        current: analysis.current,
+        candidates: analysis.candidates,
+      },
+      rules
+    );
+    if (cachedAi) {
+      // Never downgrade playable track into stale candidate
+      const safeAi = !(
+        analysis.current?.readable !== false &&
+        cachedAi.recommended?.readable === false &&
+        !cachedAi.recommended?.isCurrent
+      );
+      if (safeAi) {
+        bucket = cachedAi.bucket;
+        confidence = cachedAi.confidence;
+        reason = cachedAi.reason;
+        recommended = cachedAi.recommended;
+        resolverSource = cachedAi.resolverSource;
+        aiCacheReused++;
+      }
+    }
+
+    const defaultSelected = bucket === 'auto_swap' ? recommended : analysis.current;
+
+    upsertPlaylistTrack({
+      playlist_id: String(playlistId),
+      position: t.position,
+      original_track_id: t.originalTrackId,
+      artist_name: t.artistName,
+      track_title: t.trackTitle,
+      original_isrc: t.originalIsrc || '',
+      current_json: JSON.stringify(analysis.current),
+      recommended_json: JSON.stringify(recommended),
+      selected_track_id: String(defaultSelected.trackId),
+      selected_json: JSON.stringify(defaultSelected),
+      candidates_json: JSON.stringify(analysis.candidates),
+      bucket,
+      confidence,
+      reason,
+      resolver_source: resolverSource,
+      user_overridden: 0,
+    });
+    updated++;
+  }
+
+  return { ok: true, updated, preservedOverrides, aiCacheReused, rules };
 }

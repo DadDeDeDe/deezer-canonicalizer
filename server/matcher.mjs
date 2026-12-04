@@ -6,6 +6,7 @@ import {
   searchDeezerTracks,
 } from './deezer.mjs';
 import { matchReleaseGroup, normalizeName, stripEditionNoise } from './musicbrainz.mjs';
+import { DEFAULT_RULES, normalizeRules } from './rules.mjs';
 
 const VARIANT_PATTERNS = [
   { tag: 'live', re: /\b(live|in concert|unplugged|mtv unplugged|bbc session|peel session)\b/i },
@@ -443,11 +444,10 @@ export function effectiveDate(cand) {
   return cand.mb?.firstReleaseDate || cand.album?.releaseDate || '9999-99-99';
 }
 
-export function analyzeTrackHeuristic(fullTrack, candidates, mbArtist) {
-  const enriched = candidates.map((cand) => enrichSingleCandidate(cand, fullTrack, mbArtist));
-
+export function triageEnrichedCandidates(enriched, rawRules = DEFAULT_RULES) {
+  const rules = normalizeRules(rawRules);
   const currentCand = enriched.find((c) => c.isCurrent) || enriched[0];
-  const compatible = enriched.filter((c) => !c.variantMismatch && c.durationDiff <= 15);
+  const compatible = enriched.filter((c) => !c.variantMismatch && (c.durationDiff === undefined || c.durationDiff <= 15));
   const pool = compatible.length > 0 ? compatible : [currentCand];
 
   function rankScore(c) {
@@ -480,8 +480,6 @@ export function analyzeTrackHeuristic(fullTrack, candidates, mbArtist) {
   const currentFlags = currentCand.flags;
   const bestFlags = best.flags;
 
-  // Should AI review this track when an AI key is configured?
-  // Skip AI only when the current album is unmistakably the single earliest clean studio album.
   const hasMultipleAlbums = sortedCompatible.length > 1;
   let needsAi = false;
 
@@ -489,6 +487,16 @@ export function analyzeTrackHeuristic(fullTrack, candidates, mbArtist) {
     normalizeName(a.album?.title) === normalizeName(b.album?.title) &&
     Boolean(a.flags?.isRemaster) === Boolean(b.flags?.isRemaster) &&
     Boolean(a.flags?.isDeluxe) === Boolean(b.flags?.isDeluxe);
+
+  const sameBaseAlbum = (a, b) => {
+    const ka = stripEditionNoise(a.album?.title || '');
+    const kb = stripEditionNoise(b.album?.title || '');
+    return Boolean(ka && kb && ka === kb);
+  };
+
+  const isCleanStudio = (f) => f.isStudioAlbum && !f.isRemaster && !f.isDeluxe;
+  const isAcceptableAutoStudio = (f) =>
+    isCleanStudio(f) || (f.isStudioAlbum && rules.edition_policy === 'keep_remasters');
 
   // ---- Stale / Unplayable Track Repair ----
   if (currentCand.readable === false) {
@@ -523,12 +531,10 @@ export function analyzeTrackHeuristic(fullTrack, candidates, mbArtist) {
       };
     }
 
-    // 2. Stale compilation or single -> clean playable original studio album = auto_swap
+    // 2. Stale compilation or single -> playable studio album = auto_swap (respecting single & edition rules)
     if (
-      (currentFlags.isCompilation || currentFlags.isSingleOrEp) &&
-      bpFlags.isStudioAlbum &&
-      !bpFlags.isRemaster &&
-      !bpFlags.isDeluxe
+      (currentFlags.isCompilation || (currentFlags.isSingleOrEp && rules.auto_swap_singles)) &&
+      isAcceptableAutoStudio(bpFlags)
     ) {
       return {
         bucket: 'auto_swap',
@@ -553,6 +559,7 @@ export function analyzeTrackHeuristic(fullTrack, candidates, mbArtist) {
     };
   }
 
+  // ---- Already on Clean Original Studio Album ----
   if (
     currentFlags.isStudioAlbum &&
     !currentFlags.isRemaster &&
@@ -591,6 +598,7 @@ export function analyzeTrackHeuristic(fullTrack, candidates, mbArtist) {
     };
   }
 
+  // ---- Compilation ----
   if (currentFlags.isCompilation) {
     if (best.isCurrent || bestFlags.isCompilation) {
       return {
@@ -604,13 +612,15 @@ export function analyzeTrackHeuristic(fullTrack, candidates, mbArtist) {
       };
     }
 
-    if (bestFlags.isStudioAlbum && !bestFlags.isRemaster && !bestFlags.isDeluxe) {
+    if (isAcceptableAutoStudio(bestFlags)) {
+      const editionNote =
+        bestFlags.isRemaster || bestFlags.isDeluxe ? ' (remaster/deluxe allowed by Settings)' : '';
       return {
         bucket: 'auto_swap',
         confidence: 'high',
         recommended: best,
         current: currentCand,
-        reason: `Compilation "${currentCand.album.title}" → original studio album "${best.album.title}" (${effectiveDate(best)}).`,
+        reason: `Compilation "${currentCand.album.title}" → studio album "${best.album.title}" (${effectiveDate(best)})${editionNote}.`,
         candidates: allSorted,
         needsAi: sortedCompatible.length > 2,
       };
@@ -636,6 +646,82 @@ export function analyzeTrackHeuristic(fullTrack, candidates, mbArtist) {
     };
   }
 
+  // ---- Movie / TV Soundtrack ----
+  if (currentFlags.isSoundtrack) {
+    if (rules.soundtracks === 'keep_soundtrack') {
+      return {
+        bucket: 'already_canonical',
+        confidence: 'high',
+        recommended: currentCand,
+        current: currentCand,
+        reason: `Keeping soundtrack release "${currentCand.album.title}" (${effectiveDate(currentCand)}) per your Settings.`,
+        candidates: allSorted,
+        needsAi: false,
+      };
+    }
+    if (rules.soundtracks === 'prefer_studio' && !best.isCurrent && isAcceptableAutoStudio(bestFlags)) {
+      return {
+        bucket: 'auto_swap',
+        confidence: 'high',
+        recommended: best,
+        current: currentCand,
+        reason: `Soundtrack "${currentCand.album.title}" → studio album "${best.album.title}" (${effectiveDate(best)}) per your Settings.`,
+        candidates: allSorted,
+        needsAi: sortedCompatible.length > 2,
+      };
+    }
+  }
+
+  // ---- Remaster / Deluxe Studio Edition Rules ----
+  if (currentFlags.isStudioAlbum && (currentFlags.isRemaster || currentFlags.isDeluxe)) {
+    if (rules.edition_policy === 'keep_remasters') {
+      const olderDistinctStudio = playableCompatible.find(
+        (c) =>
+          !c.isCurrent &&
+          c.flags.isStudioAlbum &&
+          !sameBaseAlbum(c, currentCand) &&
+          effectiveYear(effectiveDate(c)) < effectiveYear(effectiveDate(currentCand)) - 1
+      );
+      if (olderDistinctStudio) {
+        return {
+          bucket: 'needs_review',
+          confidence: 'medium',
+          recommended: olderDistinctStudio,
+          current: currentCand,
+          reason: `Currently on "${currentCand.album.title}", while earlier studio album "${olderDistinctStudio.album.title}" (${effectiveDate(olderDistinctStudio)}) also exists.`,
+          candidates: allSorted,
+          needsAi: true,
+        };
+      }
+      return {
+        bucket: 'already_canonical',
+        confidence: 'high',
+        recommended: currentCand,
+        current: currentCand,
+        reason: `Keeping "${currentCand.album.title}" (${effectiveDate(currentCand)}) — remasters & deluxe editions allowed in Settings.`,
+        candidates: allSorted,
+        needsAi: false,
+      };
+    }
+
+    if (
+      rules.edition_policy === 'prefer_original' &&
+      !best.isCurrent &&
+      isCleanStudio(bestFlags) &&
+      sameBaseAlbum(best, currentCand)
+    ) {
+      return {
+        bucket: 'auto_swap',
+        confidence: 'high',
+        recommended: best,
+        current: currentCand,
+        reason: `Strict original rule: "${currentCand.album.title}" → clean original studio album "${best.album.title}" (${effectiveDate(best)}).`,
+        candidates: allSorted,
+        needsAi: sortedCompatible.length > 2,
+      };
+    }
+  }
+
   const currentNuance = [
     currentFlags.isRemaster ? 'remaster' : null,
     currentFlags.isDeluxe ? 'deluxe edition' : null,
@@ -647,8 +733,8 @@ export function analyzeTrackHeuristic(fullTrack, candidates, mbArtist) {
     .join(', ');
 
   if (!best.isCurrent && bestFlags.isStudioAlbum) {
-    // Pre-release single -> clean original studio album = auto_swap per user rule!
-    if (currentFlags.isSingleOrEp && !bestFlags.isRemaster && !bestFlags.isDeluxe) {
+    // Pre-release single -> full studio album (controlled by auto_swap_singles rule)
+    if (currentFlags.isSingleOrEp && rules.auto_swap_singles && isAcceptableAutoStudio(bestFlags)) {
       return {
         bucket: 'auto_swap',
         confidence: 'high',
@@ -704,4 +790,9 @@ export function analyzeTrackHeuristic(fullTrack, candidates, mbArtist) {
     candidates: allSorted,
     needsAi: false,
   };
+}
+
+export function analyzeTrackHeuristic(fullTrack, candidates, mbArtist, rules = DEFAULT_RULES) {
+  const enriched = candidates.map((cand) => enrichSingleCandidate(cand, fullTrack, mbArtist));
+  return triageEnrichedCandidates(enriched, rules);
 }

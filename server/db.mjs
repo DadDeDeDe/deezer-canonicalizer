@@ -570,6 +570,88 @@ export function bulkRepairStaleTracks(playlistId, mode = 'same_album') {
   return updated;
 }
 
+export function bulkApplyAlbumChoice(playlistId, opts = {}) {
+  const {
+    sourceAlbumId = '',
+    sourceAlbumTitle = '',
+    artistName = '',
+    targetMode = 'album',
+    targetAlbumId = '',
+    targetAlbumTitle = '',
+    targetIsRemaster = false,
+    targetIsDeluxe = false,
+    excludePosition = null,
+  } = opts;
+
+  const srcIdStr = String(sourceAlbumId || '');
+  const srcTitleKey = normAlbumKey(sourceAlbumTitle);
+  const artistKey = normAlbumKey(artistName);
+  const tgtIdStr = String(targetAlbumId || '');
+  const tgtTitleKey = normAlbumKey(targetAlbumTitle);
+
+  const tracks = getPlaylistTracks(playlistId);
+  const now = Date.now();
+  const positions = [];
+
+  for (const t of tracks) {
+    if (t.excluded) continue;
+    if (excludePosition !== null && Number(t.position) === Number(excludePosition)) continue;
+
+    const curAlbId = String(t.current?.album?.id || '');
+    const curAlbKey = normAlbumKey(t.current?.album?.title);
+    const trackArtistKey = normAlbumKey(t.artistName);
+
+    const matchesSource =
+      (srcIdStr && curAlbId === srcIdStr) ||
+      (srcTitleKey &&
+        curAlbKey === srcTitleKey &&
+        (!artistKey || trackArtistKey === artistKey));
+    if (!matchesSource) continue;
+
+    let chosen = null;
+    if (targetMode === 'original') {
+      if (String(t.selectedTrackId) === String(t.originalTrackId)) continue;
+      // Never accidentally downgrade a playable selection back to a stale/unplayable original in bulk
+      if (t.selected?.readable !== false && t.current?.readable === false) continue;
+      chosen = t.current;
+    } else {
+      const safePool = (t.candidates || []).filter(
+        (c) =>
+          c.readable !== false &&
+          !c.isNegativeId &&
+          !c.variantMismatch &&
+          (c.durationDiff === undefined || c.durationDiff <= 15)
+      );
+
+      chosen =
+        (tgtIdStr && safePool.find((c) => String(c.album?.id) === tgtIdStr)) ||
+        (tgtTitleKey &&
+          safePool.find(
+            (c) =>
+              normAlbumKey(c.album?.title) === tgtTitleKey &&
+              Boolean(c.flags?.isRemaster) === Boolean(targetIsRemaster) &&
+              Boolean(c.flags?.isDeluxe) === Boolean(targetIsDeluxe)
+          )) ||
+        null;
+
+      if (!chosen) continue;
+      if (String(chosen.trackId) === String(t.selectedTrackId)) continue;
+    }
+
+    stmtSelectCandidate.run(
+      String(chosen.trackId),
+      JSON.stringify(chosen),
+      1,
+      now,
+      String(playlistId),
+      t.position
+    );
+    positions.push(t.position);
+  }
+
+  return { updated: positions.length, positions };
+}
+
 export function getCacheStats() {
   const httpCount = db.prepare('SELECT COUNT(*) AS c FROM http_cache').get()?.c || 0;
   const aiCount = db.prepare('SELECT COUNT(*) AS c FROM ai_cache').get()?.c || 0;

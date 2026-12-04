@@ -10,9 +10,12 @@ import {
   ExternalLink,
   EyeOff,
   Link2,
+  Loader2,
+  Play,
   RotateCcw,
   ShieldCheck,
   Sparkles,
+  Square,
   Wrench,
   ZoomIn,
 } from 'lucide-react';
@@ -61,6 +64,9 @@ export default function TrackRow({
   track,
   duplicateInfo = null,
   inDuplicateGroup = false,
+  albumPeerCount = 1,
+  audioState = null,
+  onTogglePreview,
   onSelectCandidate,
   onToggleExcluded,
   onDeepSearch,
@@ -75,6 +81,7 @@ export default function TrackRow({
   const [toolMessage, setToolMessage] = useState(null); // { type: 'info'|'error', text }
 
   const isExcluded = Boolean(track.excluded);
+  const isUserChosen = Boolean(track.userOverridden);
   const isSwapped = String(track.selectedTrackId) !== String(track.originalTrackId);
   const selectedIsStale = track.selected?.readable === false;
   const currentWasStale = track.current?.readable === false;
@@ -103,9 +110,100 @@ export default function TrackRow({
   const hasSuggestedDiff =
     suggestedTarget && String(suggestedTarget.trackId) !== String(track.selectedTrackId);
 
+  // Show the recommended option ONLY when no explicit user choice has been made.
+  // Once the user explicitly picks a cover (including keeping the original or stale ID),
+  // always display their selected option instead of leaving the rejected recommendation up.
+  const showSuggestedOption = !isUserChosen && hasSuggestedDiff;
   const targetPreview = isSwapped ? track.selected : suggestedTarget;
-  const showDiffPair = isSwapped || hasSuggestedDiff;
+  const showDiffPair = isSwapped || showSuggestedOption;
   const bucketBadge = BUCKET_META[track.bucket] || BUCKET_META.already_canonical;
+
+  function renderPreviewButton(cand, compact = true) {
+    if (!onTogglePreview || !cand?.trackId) return null;
+    const idStr = String(cand.trackId);
+    const isThis = audioState?.trackId === idStr;
+    const isPlaying = isThis && audioState?.status === 'playing';
+    const isLoading = isThis && audioState?.status === 'loading';
+    const isError = isThis && audioState?.status === 'error';
+    const disabled = Boolean(cand.isNegativeId);
+
+    if (compact) {
+      return (
+        <button
+          type="button"
+          className={`preview-icon-btn ${isPlaying ? 'is-playing' : ''} ${isError ? 'is-error' : ''}`}
+          disabled={disabled}
+          onClick={(e) => {
+            e.stopPropagation();
+            onTogglePreview(cand.trackId);
+          }}
+          title={
+            disabled
+              ? 'No preview for deleted placeholder ID'
+              : isError
+              ? audioState.error || 'No 30s preview available'
+              : isPlaying
+              ? 'Stop 30s preview'
+              : 'Play 30s audio preview'
+          }
+          aria-label={isPlaying ? 'Stop 30s audio preview' : 'Play 30s audio preview'}
+        >
+          {isLoading ? (
+            <Loader2 size={12} className="spin" />
+          ) : isPlaying ? (
+            <Square size={10} fill="currentColor" />
+          ) : (
+            <Play size={11} fill="currentColor" style={{ marginLeft: 1 }} />
+          )}
+        </button>
+      );
+    }
+
+    return (
+      <button
+        type="button"
+        className={`preview-pill-btn ${isPlaying ? 'is-playing' : ''} ${isError ? 'is-error' : ''}`}
+        disabled={disabled}
+        onClick={(e) => {
+          e.stopPropagation();
+          onTogglePreview(cand.trackId);
+        }}
+        title={
+          disabled
+            ? 'No preview for deleted ID'
+            : isError
+            ? audioState.error || 'No 30s preview available'
+            : isPlaying
+            ? 'Stop 30s preview'
+            : 'Play 30s audio preview'
+        }
+      >
+        {isLoading ? (
+          <>
+            <Loader2 size={11} className="spin" /> Loading
+          </>
+        ) : isPlaying ? (
+          <>
+            <Square size={9} fill="currentColor" /> Stop
+          </>
+        ) : isError ? (
+          'No Clip'
+        ) : (
+          <>
+            <Play size={10} fill="currentColor" /> 30s
+          </>
+        )}
+      </button>
+    );
+  }
+
+  const currentPlaying =
+    audioState?.trackId === String(track.current?.trackId || '') &&
+    audioState?.status === 'playing';
+  const targetPlaying =
+    showDiffPair &&
+    audioState?.trackId === String(targetPreview?.trackId || '') &&
+    audioState?.status === 'playing';
 
   function openZoom(primaryCand, primaryLabel, secondaryCand = null, secondaryLabel = '') {
     if (!onZoomCover || !primaryCand) return;
@@ -190,6 +288,11 @@ export default function TrackRow({
           <div className="track-name">
             <span className={isExcluded ? 'strike-text' : ''}>{track.trackTitle}</span>
             <span className={`badge ${bucketBadge.cls}`}>{bucketBadge.label}</span>
+            {!isExcluded && isUserChosen && (
+              <span className="badge badge-green" title="You manually selected the album cover for this track">
+                <Check size={10} /> Your Pick
+              </span>
+            )}
             {track.resolverSource?.startsWith('ai:') && (
               <span className="badge badge-purple" title={`Resolved by ${track.resolverSource}`}>
                 <Sparkles size={10} /> AI
@@ -248,14 +351,20 @@ export default function TrackRow({
             {track.current?.duration ? ` • ${formatDuration(track.current.duration)}` : ''}
           </div>
           <div className="track-reason">
-            {selectedIsStale && !isSwapped && bestPlayableAlt
+            {isUserChosen && !isSwapped && selectedIsStale
+              ? `Kept original version "${track.selected?.album?.title}" by your choice (marked stale/delisted in Deezer's catalog — may be greyed out).`
+              : selectedIsStale && !isSwapped && bestPlayableAlt
               ? `Current Deezer ID is stale/delisted (may be greyed out). Live playable match available on "${bestPlayableAlt.album.title}".`
               : track.reason}
           </div>
         </div>
 
         <div className="art-diff">
-          <div className={`album-pill ${isSwapped ? 'dimmed' : ''}`}>
+          <div
+            className={`album-pill ${isSwapped ? 'dimmed' : isUserChosen ? 'target' : ''} ${
+              currentPlaying ? 'is-playing' : ''
+            }`}
+          >
             <button
               type="button"
               className="cover-zoom-btn"
@@ -263,9 +372,17 @@ export default function TrackRow({
               onClick={() =>
                 openZoom(
                   track.current,
-                  isSwapped ? 'Original in Playlist' : 'Current Cover',
+                  isSwapped
+                    ? 'Original in Playlist'
+                    : isUserChosen
+                    ? 'Selected (Kept Original)'
+                    : 'Current Cover',
                   showDiffPair ? targetPreview : null,
-                  isSwapped ? 'Selected Replacement' : 'Suggested Cover'
+                  isSwapped
+                    ? isUserChosen
+                      ? 'Selected (Your Pick)'
+                      : 'Selected Replacement'
+                    : 'Suggested Cover'
                 )
               }
             >
@@ -280,22 +397,42 @@ export default function TrackRow({
               </span>
             </button>
             <div className="album-info">
-              <div className="album-label">{isSwapped ? 'Original in Playlist' : 'Current Cover'}</div>
+              <div className="album-label">
+                {isSwapped
+                  ? 'Original in Playlist'
+                  : isUserChosen
+                  ? 'Selected (Kept Original)'
+                  : 'Current Cover'}
+              </div>
               <div className="album-title" title={track.current?.album?.title}>
                 {track.current?.album?.title}
               </div>
               <div className="album-meta">
                 <span>{getYear(track.current)}</span>
                 {track.current?.album?.nbTracks ? <span>• {track.current.album.nbTracks} trks</span> : null}
+                {albumPeerCount > 1 ? (
+                  <span style={{ color: '#c084fc' }} title={`${albumPeerCount} songs in this playlist come from this album`}>
+                    • {albumPeerCount} songs
+                  </span>
+                ) : null}
                 {currentWasStale ? <span style={{ color: '#fca5a5' }}>• Stale ID</span> : null}
               </div>
             </div>
+            {renderPreviewButton(track.current, true)}
+            {currentPlaying && (
+              <div className="pill-audio-bar">
+                <div
+                  className="pill-audio-fill"
+                  style={{ width: `${Math.round((audioState.progress || 0) * 100)}%` }}
+                />
+              </div>
+            )}
           </div>
 
           {showDiffPair && (
             <>
               <ArrowRight size={18} className="diff-arrow" />
-              <div className={`album-pill ${isSwapped ? 'target' : ''}`}>
+              <div className={`album-pill ${isSwapped ? 'target' : ''} ${targetPlaying ? 'is-playing' : ''}`}>
                 <button
                   type="button"
                   className="cover-zoom-btn"
@@ -322,7 +459,9 @@ export default function TrackRow({
                 <div className="album-info">
                   <div className="album-label">
                     {isSwapped
-                      ? 'Selected Replacement'
+                      ? isUserChosen
+                        ? 'Selected (Your Pick)'
+                        : 'Selected Replacement'
                       : selectedIsStale && bestPlayableAlt
                       ? 'Playable Replacement'
                       : 'Suggested Cover'}
@@ -340,13 +479,22 @@ export default function TrackRow({
                     ) : null}
                   </div>
                 </div>
+                {renderPreviewButton(targetPreview, true)}
+                {targetPlaying && (
+                  <div className="pill-audio-bar">
+                    <div
+                      className="pill-audio-fill"
+                      style={{ width: `${Math.round((audioState.progress || 0) * 100)}%` }}
+                    />
+                  </div>
+                )}
               </div>
             </>
           )}
         </div>
 
         <div className="track-actions">
-          {!isExcluded && hasSuggestedDiff && (
+          {!isExcluded && showSuggestedOption && (
             <button
               className="btn btn-primary btn-sm"
               disabled={saving}
@@ -483,15 +631,18 @@ export default function TrackRow({
                       </span>
                     ))}
                   </div>
-                  <a
-                    href={cand.trackLink}
-                    target="_blank"
-                    rel="noreferrer"
-                    onClick={(e) => e.stopPropagation()}
-                    style={{ fontSize: 11, display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                  >
-                    Open in Deezer <ExternalLink size={11} />
-                  </a>
+                  <div className="cover-card-footer">
+                    {renderPreviewButton(cand, false)}
+                    <a
+                      href={cand.trackLink}
+                      target="_blank"
+                      rel="noreferrer"
+                      onClick={(e) => e.stopPropagation()}
+                      style={{ fontSize: 11, display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                    >
+                      Deezer <ExternalLink size={11} />
+                    </a>
+                  </div>
                 </div>
               );
             })}

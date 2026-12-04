@@ -8,6 +8,7 @@ import {
   Download,
   ExternalLink,
   EyeOff,
+  Layers,
   Pause,
   Play,
   RotateCcw,
@@ -16,6 +17,7 @@ import {
   Sparkles,
   Trash2,
   Wrench,
+  X,
 } from 'lucide-react';
 import { api } from './api.js';
 import { analyzeDuplicates, normalizeText } from '../../shared/duplicates.mjs';
@@ -45,8 +47,137 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [lightbox, setLightbox] = useState(null);
 
+  // Album-level bulk prompt & toast notifications
+  const [albumPrompt, setAlbumPrompt] = useState(null);
+  const [applyingAlbum, setApplyingAlbum] = useState(false);
+  const [toastMsg, setToastMsg] = useState('');
+  const toastTimerRef = useRef(null);
+
+  // Single global 30s audio preview player
+  const audioRef = useRef(null);
+  const audioReqIdRef = useRef(0);
+  const audioErrTimerRef = useRef(null);
+  const [audioState, setAudioState] = useState({
+    trackId: null,
+    status: 'idle', // 'idle' | 'loading' | 'playing' | 'error'
+    progress: 0,
+    error: '',
+  });
+
   const selectedIdRef = useRef(selectedId);
   selectedIdRef.current = selectedId;
+
+  const showToast = useCallback((msg) => {
+    clearTimeout(toastTimerRef.current);
+    setToastMsg(msg);
+    toastTimerRef.current = setTimeout(() => setToastMsg(''), 4200);
+  }, []);
+
+  const stopPreview = useCallback(() => {
+    audioReqIdRef.current += 1;
+    clearTimeout(audioErrTimerRef.current);
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.removeAttribute('src');
+      audioRef.current.load();
+    }
+    setAudioState({ trackId: null, status: 'idle', progress: 0, error: '' });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      clearTimeout(toastTimerRef.current);
+      clearTimeout(audioErrTimerRef.current);
+      if (audioRef.current) {
+        audioRef.current.pause();
+      }
+    };
+  }, []);
+
+  const handleTogglePreview = useCallback(
+    async (trackId) => {
+      const idStr = String(trackId || '');
+      if (!idStr) return;
+
+      // Clicking the active playing/loading track stops it
+      if (
+        audioState.trackId === idStr &&
+        (audioState.status === 'playing' || audioState.status === 'loading')
+      ) {
+        stopPreview();
+        return;
+      }
+
+      stopPreview();
+      const reqId = ++audioReqIdRef.current;
+      setAudioState({ trackId: idStr, status: 'loading', progress: 0, error: '' });
+
+      try {
+        const res = await api.getTrackPreview(idStr);
+        if (reqId !== audioReqIdRef.current) return;
+
+        if (!res?.available || !res?.previewUrl) {
+          setAudioState({
+            trackId: idStr,
+            status: 'error',
+            progress: 0,
+            error: res?.reason || 'No 30s preview available',
+          });
+          audioErrTimerRef.current = setTimeout(() => {
+            setAudioState((prev) =>
+              prev.trackId === idStr && prev.status === 'error'
+                ? { trackId: null, status: 'idle', progress: 0, error: '' }
+                : prev
+            );
+          }, 2600);
+          return;
+        }
+
+        if (!audioRef.current) {
+          audioRef.current = new Audio();
+        }
+        const audio = audioRef.current;
+        audio.onended = () => {
+          if (reqId === audioReqIdRef.current) {
+            setAudioState({ trackId: null, status: 'idle', progress: 0, error: '' });
+          }
+        };
+        audio.ontimeupdate = () => {
+          if (reqId === audioReqIdRef.current && audio.duration > 0) {
+            setAudioState((prev) => ({
+              ...prev,
+              progress: Math.min(1, audio.currentTime / audio.duration),
+            }));
+          }
+        };
+        audio.onerror = () => {
+          if (reqId === audioReqIdRef.current) {
+            setAudioState({
+              trackId: idStr,
+              status: 'error',
+              progress: 0,
+              error: 'Could not play preview clip',
+            });
+          }
+        };
+
+        audio.src = res.previewUrl;
+        await audio.play();
+        if (reqId === audioReqIdRef.current) {
+          setAudioState({ trackId: idStr, status: 'playing', progress: 0, error: '' });
+        }
+      } catch (err) {
+        if (reqId !== audioReqIdRef.current) return;
+        setAudioState({
+          trackId: idStr,
+          status: 'error',
+          progress: 0,
+          error: err.message || 'Preview failed',
+        });
+      }
+    },
+    [audioState.trackId, audioState.status, stopPreview]
+  );
 
   const refreshPlaylists = useCallback(async () => {
     const data = await api.listPlaylists();
@@ -162,6 +293,8 @@ export default function App() {
   }
 
   async function handleSelectPlaylist(id) {
+    stopPreview();
+    setAlbumPrompt(null);
     setSelectedId(id);
     setLiveProgress(null);
     setSearchQuery('');
@@ -172,6 +305,8 @@ export default function App() {
     e.stopPropagation();
     await api.deletePlaylist(id);
     if (selectedId === id) {
+      stopPreview();
+      setAlbumPrompt(null);
       setSelectedId(null);
       setActivePlaylist(null);
       setTracks([]);
@@ -179,8 +314,100 @@ export default function App() {
     await refreshPlaylists();
   }
 
+  function maybeOfferAlbumBulk(prevTrack, chosen) {
+    if (!activePlaylist || !prevTrack || !chosen) return;
+    const isRevert = String(chosen.trackId) === String(prevTrack.originalTrackId);
+    const srcId = String(prevTrack.current?.album?.id || '');
+    const srcTitle = prevTrack.current?.album?.title || '';
+    const srcTitleKey = normalizeText(srcTitle);
+    const artistKey = normalizeText(prevTrack.artistName);
+    const tgtId = String(chosen.album?.id || '');
+    const tgtTitle = chosen.album?.title || '';
+    const tgtTitleKey = normalizeText(tgtTitle);
+    const tgtRemaster = Boolean(chosen.flags?.isRemaster);
+    const tgtDeluxe = Boolean(chosen.flags?.isDeluxe);
+
+    let matchCount = 0;
+    for (const t of tracks) {
+      if (t.excluded || t.position === prevTrack.position) continue;
+      const curAlbId = String(t.current?.album?.id || '');
+      const curAlbKey = normalizeText(t.current?.album?.title);
+      const matchesSource =
+        (srcId && curAlbId === srcId) ||
+        (srcTitleKey && curAlbKey === srcTitleKey && normalizeText(t.artistName) === artistKey);
+      if (!matchesSource) continue;
+
+      if (isRevert) {
+        if (String(t.selectedTrackId) === String(t.originalTrackId)) continue;
+        if (t.selected?.readable !== false && t.current?.readable === false) continue;
+        matchCount++;
+      } else {
+        const safePool = (t.candidates || []).filter(
+          (c) =>
+            c.readable !== false &&
+            !c.isNegativeId &&
+            !c.variantMismatch &&
+            (c.durationDiff === undefined || c.durationDiff <= 15)
+        );
+        const cand =
+          (tgtId && safePool.find((c) => String(c.album?.id) === tgtId)) ||
+          (tgtTitleKey &&
+            safePool.find(
+              (c) =>
+                normalizeText(c.album?.title) === tgtTitleKey &&
+                Boolean(c.flags?.isRemaster) === tgtRemaster &&
+                Boolean(c.flags?.isDeluxe) === tgtDeluxe
+            )) ||
+          null;
+        if (cand && String(cand.trackId) !== String(t.selectedTrackId)) {
+          matchCount++;
+        }
+      }
+    }
+
+    if (matchCount > 0) {
+      setAlbumPrompt({
+        playlistId: activePlaylist.id,
+        count: matchCount,
+        artistName: prevTrack.artistName,
+        sourceAlbumId: srcId,
+        sourceAlbumTitle: srcTitle,
+        targetMode: isRevert ? 'original' : 'album',
+        targetAlbumId: tgtId,
+        targetAlbumTitle: tgtTitle,
+        targetCover: chosen.album?.coverMedium || '',
+        targetIsRemaster: tgtRemaster,
+        targetIsDeluxe: tgtDeluxe,
+        excludePosition: prevTrack.position,
+      });
+    } else {
+      setAlbumPrompt(null);
+    }
+  }
+
+  async function handleApplyAlbumBulk() {
+    if (!albumPrompt || !activePlaylist) return;
+    setApplyingAlbum(true);
+    try {
+      const res = await api.bulkApplyAlbum(activePlaylist.id, albumPrompt);
+      setAlbumPrompt(null);
+      await loadPlaylistDetail(activePlaylist.id, false);
+      await refreshPlaylists();
+      if (res?.updated > 0) {
+        showToast(
+          albumPrompt.targetMode === 'original'
+            ? `Kept original cover for ${res.updated} other ${res.updated === 1 ? 'track' : 'tracks'} from "${albumPrompt.sourceAlbumTitle}".`
+            : `Applied "${albumPrompt.targetAlbumTitle}" to ${res.updated} other ${res.updated === 1 ? 'track' : 'tracks'}!`
+        );
+      }
+    } finally {
+      setApplyingAlbum(false);
+    }
+  }
+
   async function handleSelectCandidate(position, trackId) {
     if (!activePlaylist) return;
+    const prevTrack = tracks.find((t) => t.position === position);
     const res = await api.selectCandidate(activePlaylist.id, position, trackId);
     setTracks((prev) =>
       prev.map((t) =>
@@ -190,6 +417,7 @@ export default function App() {
       )
     );
     refreshPlaylists();
+    maybeOfferAlbumBulk(prevTrack, res.selected);
   }
 
   async function handleToggleExcluded(position, excluded) {
@@ -214,6 +442,7 @@ export default function App() {
 
   async function handleAddCustomTrack(position, urlOrId) {
     if (!activePlaylist) return null;
+    const prevTrack = tracks.find((t) => t.position === position);
     const res = await api.addCustomTrack(activePlaylist.id, position, urlOrId);
     if (res?.selected) {
       setTracks((prev) =>
@@ -230,6 +459,7 @@ export default function App() {
         )
       );
       refreshPlaylists();
+      maybeOfferAlbumBulk(prevTrack, res.selected);
     }
     return res;
   }
@@ -266,6 +496,26 @@ export default function App() {
 
   // Duplicate analysis (live, reflects current selections & exclusions)
   const dupAnalysis = useMemo(() => analyzeDuplicates(tracks), [tracks]);
+
+  // Count how many non-excluded tracks share each source album (for subtle multi-track album hints)
+  const albumPeerCounts = useMemo(() => {
+    const map = new Map();
+    for (const t of tracks) {
+      if (t.excluded) continue;
+      const key = t.current?.album?.id
+        ? `id:${t.current.album.id}`
+        : `t:${normalizeText(t.artistName)}|${normalizeText(t.current?.album?.title)}`;
+      map.set(key, (map.get(key) || 0) + 1);
+    }
+    return map;
+  }, [tracks]);
+
+  function getAlbumPeerCount(track) {
+    const key = track.current?.album?.id
+      ? `id:${track.current.album.id}`
+      : `t:${normalizeText(track.artistName)}|${normalizeText(track.current?.album?.title)}`;
+    return albumPeerCounts.get(key) || 1;
+  }
 
   // Bucket & health counts
   const counts = useMemo(() => {
@@ -408,7 +658,7 @@ export default function App() {
           <button
             className="btn btn-secondary btn-sm"
             onClick={() => setShowSettings(true)}
-            title="AI Resolver Settings"
+            title="Settings & Canonical Rules"
           >
             <Settings size={14} />
             <span
@@ -783,6 +1033,9 @@ export default function App() {
                             track={track}
                             duplicateInfo={dupAnalysis.byPosition.get(track.position)}
                             inDuplicateGroup
+                            albumPeerCount={getAlbumPeerCount(track)}
+                            audioState={audioState}
+                            onTogglePreview={handleTogglePreview}
                             onSelectCandidate={handleSelectCandidate}
                             onToggleExcluded={handleToggleExcluded}
                             onDeepSearch={handleDeepSearch}
@@ -815,6 +1068,9 @@ export default function App() {
                     key={`${track.playlistId}-${track.position}`}
                     track={track}
                     duplicateInfo={dupAnalysis.byPosition.get(track.position)}
+                    albumPeerCount={getAlbumPeerCount(track)}
+                    audioState={audioState}
+                    onTogglePreview={handleTogglePreview}
                     onSelectCandidate={handleSelectCandidate}
                     onToggleExcluded={handleToggleExcluded}
                     onDeepSearch={handleDeepSearch}
@@ -825,6 +1081,76 @@ export default function App() {
                 ))
               )}
             </div>
+
+            {albumPrompt && albumPrompt.playlistId === activePlaylist.id && (
+              <div className="floating-action-bar">
+                {albumPrompt.targetCover && (
+                  <img
+                    className="floating-bar-thumb"
+                    src={albumPrompt.targetCover}
+                    alt={albumPrompt.targetAlbumTitle}
+                  />
+                )}
+                <div className="floating-bar-text">
+                  <div className="floating-bar-title">
+                    <Layers size={14} color="#c084fc" />
+                    {albumPrompt.targetMode === 'original' ? (
+                      <>
+                        Keep original cover for{' '}
+                        <strong>
+                          {albumPrompt.count} other {albumPrompt.count === 1 ? 'track' : 'tracks'}
+                        </strong>{' '}
+                        from &ldquo;{albumPrompt.sourceAlbumTitle}&rdquo;?
+                      </>
+                    ) : (
+                      <>
+                        Apply <strong>&ldquo;{albumPrompt.targetAlbumTitle}&rdquo;</strong> to{' '}
+                        <strong>
+                          {albumPrompt.count} other {albumPrompt.count === 1 ? 'track' : 'tracks'}
+                        </strong>{' '}
+                        from &ldquo;{albumPrompt.sourceAlbumTitle}&rdquo;?
+                      </>
+                    )}
+                  </div>
+                  <div className="floating-bar-sub">
+                    Only applies to playable, matching-version tracks (skips excluded tracks).
+                  </div>
+                </div>
+                <div className="floating-bar-actions">
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={isScanning || applyingAlbum}
+                    onClick={handleApplyAlbumBulk}
+                  >
+                    <CheckCheck size={14} />{' '}
+                    {applyingAlbum ? 'Applying...' : `Apply to All ${albumPrompt.count}`}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => setAlbumPrompt(null)}
+                    title="Dismiss"
+                  >
+                    <X size={15} />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {toastMsg && (
+              <div className="toast-banner">
+                <span>{toastMsg}</span>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setToastMsg('')}
+                  style={{ padding: 2 }}
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            )}
           </>
         )}
       </main>
@@ -840,13 +1166,35 @@ export default function App() {
 
       {showSettings && (
         <SettingsModal
+          activePlaylist={activePlaylist}
+          isScanning={Boolean(isScanning)}
           onClose={() => setShowSettings(false)}
-          onSaved={(ai) => setAiStatus(ai)}
+          onSaved={async ({ ai, reapplyResult }) => {
+            if (ai) setAiStatus(ai);
+            if (reapplyResult && activePlaylist) {
+              await loadPlaylistDetail(activePlaylist.id, false);
+              await refreshPlaylists();
+              const keptNote =
+                reapplyResult.preservedOverrides > 0
+                  ? ` (preserved ${reapplyResult.preservedOverrides} manual ${
+                      reapplyResult.preservedOverrides === 1 ? 'pick' : 'picks'
+                    })`
+                  : '';
+              showToast(
+                `Re-applied rules to ${reapplyResult.updated} tracks${keptNote}.`
+              );
+            }
+          }}
         />
       )}
 
       {lightbox && (
-        <CoverLightbox lightbox={lightbox} onClose={() => setLightbox(null)} />
+        <CoverLightbox
+          lightbox={lightbox}
+          audioState={audioState}
+          onTogglePreview={handleTogglePreview}
+          onClose={() => setLightbox(null)}
+        />
       )}
     </div>
   );

@@ -3,6 +3,7 @@ import path from 'node:path';
 import http from 'node:http';
 import {
   ROOT_DIR,
+  bulkApplyAlbumChoice,
   bulkApplyBucket,
   bulkRepairStaleTracks,
   bulkSetExcluded,
@@ -22,11 +23,12 @@ import {
 import {
   getActiveJobState,
   pauseScan,
+  reapplyRulesToPlaylist,
   rerunAiOnPlaylist,
   scanEvents,
   startPlaylistScan,
 } from './scanner.mjs';
-import { hydrateAlbum, hydrateTrack, resolveTrackId } from './deezer.mjs';
+import { fetchFreshTrackPreview, hydrateAlbum, hydrateTrack, resolveTrackId } from './deezer.mjs';
 import { getArtistReleaseGroups } from './musicbrainz.mjs';
 import {
   buildCandidateObject,
@@ -34,6 +36,7 @@ import {
   searchArtistDiscographyForTrack,
 } from './matcher.mjs';
 import { DEFAULT_MODELS, getActiveAiConfig } from './ai-resolver.mjs';
+import { DEFAULT_RULES, getActiveRules, saveRules } from './rules.mjs';
 import { analyzeDuplicates } from '../shared/duplicates.mjs';
 
 // Load optional .env file without extra dependencies
@@ -187,14 +190,24 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, {
         ok: true,
         ai: { enabled: ai.enabled, provider: ai.provider, model: ai.model },
+        rules: getActiveRules(),
         cacheStats: getCacheStats(),
       });
+    }
+
+    // ---- On-demand 30s Audio Preview ----
+    const previewMatch = pathname.match(/^\/api\/tracks\/([^/]+)\/preview$/);
+    if (method === 'GET' && previewMatch) {
+      const trackId = decodeURIComponent(previewMatch[1]);
+      const result = await fetchFreshTrackPreview(trackId);
+      return sendJson(res, 200, { ok: true, trackId, ...result });
     }
 
     // ---- Settings ----
     if (method === 'GET' && pathname === '/api/settings') {
       const s = getAllSettings();
       const ai = getActiveAiConfig();
+      const rules = getActiveRules();
       const masked = ai.apiKey
         ? `${ai.apiKey.slice(0, 4)}••••${ai.apiKey.slice(-4)}`
         : '';
@@ -204,6 +217,8 @@ const server = http.createServer(async (req, res) => {
         has_api_key: Boolean(ai.apiKey),
         masked_api_key: masked,
         default_models: DEFAULT_MODELS,
+        rules,
+        default_rules: DEFAULT_RULES,
       });
     }
 
@@ -220,10 +235,12 @@ const server = http.createServer(async (req, res) => {
       } else if (typeof body.ai_api_key === 'string' && body.ai_api_key.trim()) {
         setSetting('ai_api_key', body.ai_api_key.trim());
       }
+      const rules = body.rules ? saveRules(body.rules) : getActiveRules();
       const ai = getActiveAiConfig();
       return sendJson(res, 200, {
         ok: true,
         ai: { enabled: ai.enabled, provider: ai.provider, model: ai.model },
+        rules,
       });
     }
 
@@ -294,6 +311,11 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, result);
       }
 
+      if (method === 'POST' && subpath === 'reapply-rules') {
+        const result = reapplyRulesToPlaylist(playlistId);
+        return sendJson(res, 200, result);
+      }
+
       if (method === 'POST' && subpath === 'bulk') {
         const body = await readJsonBody(req);
         const updated = bulkApplyBucket(
@@ -302,6 +324,12 @@ const server = http.createServer(async (req, res) => {
           body.mode === 'original' ? 'original' : 'recommended'
         );
         return sendJson(res, 200, { ok: true, updated });
+      }
+
+      if (method === 'POST' && subpath === 'bulk-album') {
+        const body = await readJsonBody(req);
+        const result = bulkApplyAlbumChoice(playlistId, body);
+        return sendJson(res, 200, { ok: true, ...result });
       }
 
       if (method === 'POST' && subpath === 'bulk-exclude') {

@@ -31,6 +31,8 @@ export const api = {
     }),
   rerunAi: (id) =>
     apiFetch(`/api/playlists/${encodeURIComponent(id)}/rerun-ai`, { method: 'POST' }),
+  reapplyRules: (id) =>
+    apiFetch(`/api/playlists/${encodeURIComponent(id)}/reapply-rules`, { method: 'POST' }),
   deletePlaylist: (id) =>
     apiFetch(`/api/playlists/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   selectCandidate: (playlistId, position, trackId) =>
@@ -48,6 +50,13 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ bucket, mode }),
     }),
+  bulkApplyAlbum: (playlistId, payload) =>
+    apiFetch(`/api/playlists/${encodeURIComponent(playlistId)}/bulk-album`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getTrackPreview: (trackId) =>
+    apiFetch(`/api/tracks/${encodeURIComponent(trackId)}/preview`),
   bulkExclude: (playlistId, positions, excluded = true) =>
     apiFetch(`/api/playlists/${encodeURIComponent(playlistId)}/bulk-exclude`, {
       method: 'POST',

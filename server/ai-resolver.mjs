@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { getAiCache, getAllSettings, setAiCache } from './db.mjs';
 import { effectiveDate } from './matcher.mjs';
+import { areDefaultRules, getActiveRules, getRulesCacheSuffix, normalizeRules } from './rules.mjs';
 
 export const DEFAULT_MODELS = {
   gemini: 'gemini-2.5-flash',
@@ -68,7 +69,39 @@ Respond ONLY with valid JSON matching this exact structure:
   ]
 }`;
 
-function buildCacheKey(item, provider, model) {
+function buildSystemPrompt(rawRules) {
+  const rules = normalizeRules(rawRules);
+  if (areDefaultRules(rules)) return SYSTEM_PROMPT;
+
+  const overrides = [];
+  if (!rules.auto_swap_singles) {
+    overrides.push(
+      '- Pre-release Singles override: Do NOT "auto_swap" tracks currently on a Single/EP to a studio album; route them to "needs_review" so the user can choose whether to keep the single cover art.'
+    );
+  }
+  if (rules.edition_policy === 'prefer_original') {
+    overrides.push(
+      '- Remaster/Deluxe override (Strict Original): If the current track is on a Remaster or Deluxe edition AND a playable non-remaster standard original edition of the SAME studio album exists in candidates, pick that clean original edition and mark "auto_swap".'
+    );
+  } else if (rules.edition_policy === 'keep_remasters') {
+    overrides.push(
+      '- Remaster/Deluxe override (Allow Remasters/Deluxe): Treat playable Remaster or Deluxe editions of a studio album as "already_canonical" (do not flag them for switching to a non-remaster edition). Also, when moving a track off a compilation or single, you MAY "auto_swap" to a playable Remaster/Deluxe studio album if no plain standard edition exists.'
+    );
+  }
+  if (rules.soundtracks === 'prefer_studio') {
+    overrides.push(
+      '- Soundtrack override (Prefer Studio Album): If the current track is on a Movie/TV Soundtrack AND a playable original studio album by the artist exists in candidates, pick the studio album and mark "auto_swap".'
+    );
+  } else if (rules.soundtracks === 'keep_soundtrack') {
+    overrides.push(
+      '- Soundtrack override (Keep Soundtracks): Treat playable Movie/TV Soundtrack releases as "already_canonical" (keep the current soundtrack track).'
+    );
+  }
+
+  return `${SYSTEM_PROMPT}\n\nACTIVE USER SETTINGS OVERRIDES (these take precedence over conflicting clauses above):\n${overrides.join('\n')}`;
+}
+
+export function buildAiCacheKey(item, provider, model, rules = getActiveRules()) {
   const currentUnplayable = item.current.readable === false;
   const sig = {
     artist: item.artistName,
@@ -78,7 +111,24 @@ function buildCacheKey(item, provider, model) {
     candidates: item.candidates.slice(0, 8).map((c) => `${c.trackId}:${c.album.id}:${c.album.title}`),
   };
   const hash = crypto.createHash('sha1').update(JSON.stringify(sig)).digest('hex');
-  return `ai:v2:${provider}:${model}:${hash}`;
+  return `ai:v2:${provider}:${model}:${hash}${getRulesCacheSuffix(rules)}`;
+}
+
+export function lookupCachedAiDecision(item, rules = getActiveRules()) {
+  const cfg = getActiveAiConfig();
+  if (!cfg.enabled) return null;
+  const cacheKey = buildAiCacheKey(item, cfg.provider, cfg.model, rules);
+  const cached = getAiCache(cacheKey);
+  if (!cached) return null;
+  const idx = cached.chosen_candidate_index;
+  if (!Number.isInteger(idx) || !item.candidates[idx]) return null;
+  return {
+    recommended: item.candidates[idx],
+    bucket: cached.bucket,
+    confidence: cached.confidence,
+    reason: cached.reason,
+    resolverSource: `ai:${cfg.provider} (cached)`,
+  };
 }
 
 function buildCompactItem(item) {
@@ -130,14 +180,14 @@ function extractJsonObject(text) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function callGemini(apiKey, model, payloadText) {
+async function callGemini(apiKey, model, payloadText, systemPrompt) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
   for (let attempt = 1; attempt <= 3; attempt++) {
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+        systemInstruction: { parts: [{ text: systemPrompt }] },
         contents: [{ role: 'user', parts: [{ text: payloadText }] }],
         generationConfig: {
           temperature: 0.1,
@@ -160,7 +210,7 @@ async function callGemini(apiKey, model, payloadText) {
   throw new Error('Gemini API rate-limited after retries');
 }
 
-async function callOpenAI(apiKey, model, payloadText) {
+async function callOpenAI(apiKey, model, payloadText, systemPrompt) {
   const res = await fetch('https://api.openai.com/v1/chat/completions', {
     method: 'POST',
     headers: {
@@ -172,7 +222,7 @@ async function callOpenAI(apiKey, model, payloadText) {
       temperature: 0.1,
       response_format: { type: 'json_object' },
       messages: [
-        { role: 'system', content: SYSTEM_PROMPT },
+        { role: 'system', content: systemPrompt },
         { role: 'user', content: payloadText },
       ],
     }),
@@ -186,7 +236,7 @@ async function callOpenAI(apiKey, model, payloadText) {
   return extractJsonObject(text);
 }
 
-async function callAnthropic(apiKey, model, payloadText) {
+async function callAnthropic(apiKey, model, payloadText, systemPrompt) {
   const res = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: {
@@ -198,7 +248,7 @@ async function callAnthropic(apiKey, model, payloadText) {
       model,
       max_tokens: 2048,
       temperature: 0.1,
-      system: SYSTEM_PROMPT,
+      system: systemPrompt,
       messages: [{ role: 'user', content: payloadText }],
     }),
   });
@@ -218,14 +268,15 @@ const VALID_CONF = new Set(['high', 'medium', 'low']);
  * Resolve a batch of tracks using the configured AI provider (with SQLite cache).
  * Returns a Map<position, { recommended, bucket, confidence, reason, resolverSource }>
  */
-export async function resolveBatchWithAi(items) {
+export async function resolveBatchWithAi(items, rawRules = null) {
   const cfg = getActiveAiConfig();
+  const rules = rawRules ? normalizeRules(rawRules) : getActiveRules();
   const resolved = new Map();
   if (!cfg.enabled || !items.length) return resolved;
 
   const uncached = [];
   for (const item of items) {
-    const cacheKey = buildCacheKey(item, cfg.provider, cfg.model);
+    const cacheKey = buildAiCacheKey(item, cfg.provider, cfg.model, rules);
     const cached = getAiCache(cacheKey);
     if (cached) {
       const idx = cached.chosen_candidate_index;
@@ -245,6 +296,7 @@ export async function resolveBatchWithAi(items) {
 
   if (uncached.length === 0) return resolved;
 
+  const systemPrompt = buildSystemPrompt(rules);
   const payloadText = JSON.stringify(
     { tracks: uncached.map(({ item }) => buildCompactItem(item)) },
     null,
@@ -253,11 +305,11 @@ export async function resolveBatchWithAi(items) {
 
   let parsed;
   if (cfg.provider === 'gemini') {
-    parsed = await callGemini(cfg.apiKey, cfg.model, payloadText);
+    parsed = await callGemini(cfg.apiKey, cfg.model, payloadText, systemPrompt);
   } else if (cfg.provider === 'openai') {
-    parsed = await callOpenAI(cfg.apiKey, cfg.model, payloadText);
+    parsed = await callOpenAI(cfg.apiKey, cfg.model, payloadText, systemPrompt);
   } else if (cfg.provider === 'anthropic') {
-    parsed = await callAnthropic(cfg.apiKey, cfg.model, payloadText);
+    parsed = await callAnthropic(cfg.apiKey, cfg.model, payloadText, systemPrompt);
   } else {
     return resolved;
   }
