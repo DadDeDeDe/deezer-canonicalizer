@@ -1,6 +1,7 @@
 node_modules/
 data/
 output/
+dist-package/
 .env
 .env.local
 *.log
