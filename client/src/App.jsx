@@ -1,10 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCheck,
+  Copy,
   Database,
   Disc3,
   Download,
   ExternalLink,
+  EyeOff,
   Pause,
   Play,
   RotateCcw,
@@ -12,8 +15,10 @@ import {
   Settings,
   Sparkles,
   Trash2,
+  Wrench,
 } from 'lucide-react';
 import { api } from './api.js';
+import { analyzeDuplicates, normalizeText } from '../../shared/duplicates.mjs';
 import TrackRow from './components/TrackRow.jsx';
 import ExportModal from './components/ExportModal.jsx';
 import SettingsModal from './components/SettingsModal.jsx';
@@ -187,9 +192,65 @@ export default function App() {
     refreshPlaylists();
   }
 
+  async function handleToggleExcluded(position, excluded) {
+    if (!activePlaylist) return;
+    const res = await api.setTrackExcluded(activePlaylist.id, position, excluded);
+    setTracks((prev) =>
+      prev.map((t) => (t.position === position ? { ...t, excluded: res.excluded } : t))
+    );
+    refreshPlaylists();
+  }
+
+  async function handleDeepSearch(position) {
+    if (!activePlaylist) return null;
+    const res = await api.deepSearchTrack(activePlaylist.id, position);
+    if (res?.candidates) {
+      setTracks((prev) =>
+        prev.map((t) => (t.position === position ? { ...t, candidates: res.candidates } : t))
+      );
+    }
+    return res;
+  }
+
+  async function handleAddCustomTrack(position, urlOrId) {
+    if (!activePlaylist) return null;
+    const res = await api.addCustomTrack(activePlaylist.id, position, urlOrId);
+    if (res?.selected) {
+      setTracks((prev) =>
+        prev.map((t) =>
+          t.position === position
+            ? {
+                ...t,
+                candidates: res.candidates || t.candidates,
+                selectedTrackId: res.selected.trackId,
+                selected: res.selected,
+                userOverridden: true,
+              }
+            : t
+        )
+      );
+      refreshPlaylists();
+    }
+    return res;
+  }
+
   async function handleBulk(bucket, mode) {
     if (!activePlaylist) return;
     await api.bulkApply(activePlaylist.id, bucket, mode);
+    await loadPlaylistDetail(activePlaylist.id, false);
+    await refreshPlaylists();
+  }
+
+  async function handleExcludeExactDuplicates() {
+    if (!activePlaylist || dupAnalysis.exactExtraPositions.length === 0) return;
+    await api.bulkExclude(activePlaylist.id, dupAnalysis.exactExtraPositions, true);
+    await loadPlaylistDetail(activePlaylist.id, false);
+    await refreshPlaylists();
+  }
+
+  async function handleRepairStale(mode) {
+    if (!activePlaylist) return;
+    await api.repairStale(activePlaylist.id, mode);
     await loadPlaylistDetail(activePlaylist.id, false);
     await refreshPlaylists();
   }
@@ -203,28 +264,100 @@ export default function App() {
     }
   }
 
-  // Bucket counts
+  // Duplicate analysis (live, reflects current selections & exclusions)
+  const dupAnalysis = useMemo(() => analyzeDuplicates(tracks), [tracks]);
+
+  // Bucket & health counts
   const counts = useMemo(() => {
     let needs_review = 0;
     let auto_swap = 0;
     let already_canonical = 0;
     let no_match_found = 0;
     let changed = 0;
+    let excluded = 0;
+    let unplayable = 0;
+    let sameAlbumRepairable = 0;
+    let anyPlayableRepairable = 0;
+
     for (const t of tracks) {
       if (t.bucket === 'needs_review') needs_review++;
       else if (t.bucket === 'auto_swap') auto_swap++;
       else if (t.bucket === 'already_canonical') already_canonical++;
       else if (t.bucket === 'no_match_found') no_match_found++;
+
+      if (t.excluded) {
+        excluded++;
+        continue;
+      }
       if (String(t.selectedTrackId) !== String(t.originalTrackId)) changed++;
+
+      if (t.selected?.readable === false) {
+        unplayable++;
+        const playableAlts = (t.candidates || []).filter(
+          (c) =>
+            String(c.trackId) !== String(t.selectedTrackId) &&
+            c.readable !== false &&
+            !c.isNegativeId &&
+            !c.variantMismatch &&
+            (c.durationDiff === undefined || c.durationDiff <= 15) &&
+            !c.flags?.isCompilation
+        );
+        if (playableAlts.length > 0) {
+          anyPlayableRepairable++;
+          const curKey = normalizeText(t.selected?.album?.title);
+          const curRemaster = Boolean(t.selected?.flags?.isRemaster);
+          const curDeluxe = Boolean(t.selected?.flags?.isDeluxe);
+          const sameAlb = playableAlts.some(
+            (c) =>
+              normalizeText(c.album?.title) === curKey &&
+              Boolean(c.flags?.isRemaster) === curRemaster &&
+              Boolean(c.flags?.isDeluxe) === curDeluxe
+          );
+          if (sameAlb) sameAlbumRepairable++;
+        }
+      }
     }
-    return { needs_review, auto_swap, already_canonical, no_match_found, changed, all: tracks.length };
-  }, [tracks]);
+    return {
+      needs_review,
+      auto_swap,
+      already_canonical,
+      no_match_found,
+      changed,
+      excluded,
+      unplayable,
+      sameAlbumRepairable,
+      anyPlayableRepairable,
+      duplicates: dupAnalysis.summary.unresolvedGroups,
+      all: tracks.length,
+    };
+  }, [tracks, dupAnalysis]);
+
+  const filteredDuplicateGroups = useMemo(() => {
+    if (activeTab !== 'duplicates') return [];
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return dupAnalysis.groups;
+    return dupAnalysis.groups.filter((g) =>
+      g.tracks.some(
+        (t) =>
+          t.trackTitle.toLowerCase().includes(q) ||
+          t.artistName.toLowerCase().includes(q) ||
+          (t.current?.album?.title || '').toLowerCase().includes(q) ||
+          (t.selected?.album?.title || '').toLowerCase().includes(q)
+      )
+    );
+  }, [activeTab, dupAnalysis.groups, searchQuery]);
 
   const filteredTracks = useMemo(() => {
+    if (activeTab === 'duplicates') return [];
     const q = searchQuery.trim().toLowerCase();
     return tracks.filter((t) => {
-      if (activeTab === 'changed' && String(t.selectedTrackId) === String(t.originalTrackId)) return false;
-      if (activeTab !== 'all' && activeTab !== 'changed' && t.bucket !== activeTab) return false;
+      if (activeTab === 'changed') {
+        if (t.excluded || String(t.selectedTrackId) === String(t.originalTrackId)) return false;
+      } else if (activeTab === 'unplayable') {
+        if (t.excluded || t.selected?.readable !== false) return false;
+      } else if (activeTab !== 'all' && t.bucket !== activeTab) {
+        return false;
+      }
       if (!q) return true;
       return (
         t.trackTitle.toLowerCase().includes(q) ||
@@ -439,7 +572,8 @@ export default function App() {
                     disabled={tracks.length === 0}
                     onClick={() => setShowExport(true)}
                   >
-                    <Download size={15} /> Export ({counts.changed} Swaps)
+                    <Download size={15} /> Export ({counts.changed} Swaps
+                    {counts.excluded > 0 ? ` • ${counts.excluded} Excl` : ''})
                   </button>
                 </div>
               </div>
@@ -477,6 +611,20 @@ export default function App() {
                   onClick={() => setActiveTab('auto_swap')}
                 >
                   Auto-Swaps <span className="tab-count">{counts.auto_swap}</span>
+                </button>
+                <button
+                  className={`tab red ${activeTab === 'unplayable' ? 'active' : ''}`}
+                  onClick={() => setActiveTab('unplayable')}
+                  title="Tracks with stale or delisted Deezer catalog IDs (may be greyed out in Deezer)"
+                >
+                  Unplayable <span className="tab-count">{counts.unplayable}</span>
+                </button>
+                <button
+                  className={`tab purple ${activeTab === 'duplicates' ? 'active' : ''}`}
+                  onClick={() => setActiveTab('duplicates')}
+                  title="Exact duplicates, same-album duplicates, and intentional dual-version tracks"
+                >
+                  Duplicates <span className="tab-count">{counts.duplicates}</span>
                 </button>
                 <button
                   className={`tab ${activeTab === 'changed' ? 'active' : ''}`}
@@ -534,6 +682,40 @@ export default function App() {
                       </button>
                     </>
                   )}
+                {activeTab === 'unplayable' && counts.unplayable > 0 && (
+                  <>
+                    {counts.sameAlbumRepairable > 0 && (
+                      <button
+                        className="btn btn-green btn-sm"
+                        disabled={isScanning}
+                        onClick={() => handleRepairStale('same_album')}
+                        title="Safely upgrade stale IDs to live playable IDs on the exact same album edition (zero cover change)"
+                      >
+                        <Wrench size={13} /> Repair Same-Album ({counts.sameAlbumRepairable})
+                      </button>
+                    )}
+                    {counts.anyPlayableRepairable > counts.sameAlbumRepairable && (
+                      <button
+                        className="btn btn-secondary btn-sm"
+                        disabled={isScanning}
+                        onClick={() => handleRepairStale('best_playable')}
+                        title="Repair all stale IDs that have a live playable studio/remaster match on Deezer"
+                      >
+                        <Wrench size={13} /> Repair All Playable ({counts.anyPlayableRepairable})
+                      </button>
+                    )}
+                  </>
+                )}
+                {activeTab === 'duplicates' && dupAnalysis.exactExtraPositions.length > 0 && (
+                  <button
+                    className="btn btn-amber btn-sm"
+                    disabled={isScanning}
+                    onClick={handleExcludeExactDuplicates}
+                    title="Exclude extra copies that share an identical Track ID (never removes Different Version pairs)"
+                  >
+                    <EyeOff size={13} /> Exclude Exact Dupes ({dupAnalysis.exactExtraPositions.length})
+                  </button>
+                )}
                 <div className="search-box">
                   <Search size={14} />
                   <input
@@ -547,7 +729,72 @@ export default function App() {
             </div>
 
             <div className="track-list">
-              {filteredTracks.length === 0 ? (
+              {activeTab === 'duplicates' ? (
+                filteredDuplicateGroups.length === 0 ? (
+                  <div
+                    style={{
+                      textAlign: 'center',
+                      padding: '48px 20px',
+                      color: 'var(--text-dim)',
+                      fontSize: 13.5,
+                    }}
+                  >
+                    {dupAnalysis.groups.length === 0
+                      ? 'No duplicate or dual-version songs detected in this playlist!'
+                      : 'No duplicate groups match your search filter.'}
+                  </div>
+                ) : (
+                  filteredDuplicateGroups.map((group) => (
+                    <div key={group.id} className={`dup-group dup-group-${group.kind}`}>
+                      <div className="dup-group-header">
+                        <div className="dup-group-title-row">
+                          <span
+                            className={`badge ${
+                              group.kind === 'exact_id'
+                                ? 'badge-red'
+                                : group.kind === 'different_version'
+                                ? 'badge-blue'
+                                : 'badge-amber'
+                            }`}
+                          >
+                            <Copy size={10} /> {group.label}
+                          </span>
+                          <strong>
+                            {group.artistName} — {group.trackTitle}
+                          </strong>
+                          <span className="dup-group-count">
+                            {group.activeCount} active of {group.tracks.length}
+                          </span>
+                          {group.hasSoundiizRisk && group.activeCount >= 2 && (
+                            <span
+                              className="badge badge-amber"
+                              title="Both kept copies share identical Artist + Title; Soundiiz/Deezer may skip the second one during import"
+                            >
+                              <AlertTriangle size={10} /> Soundiiz Heads-Up
+                            </span>
+                          )}
+                        </div>
+                        <div className="dup-group-desc">{group.explanation}</div>
+                      </div>
+                      <div className="dup-group-tracks">
+                        {group.tracks.map((track) => (
+                          <TrackRow
+                            key={`${track.playlistId}-${track.position}`}
+                            track={track}
+                            duplicateInfo={dupAnalysis.byPosition.get(track.position)}
+                            inDuplicateGroup
+                            onSelectCandidate={handleSelectCandidate}
+                            onToggleExcluded={handleToggleExcluded}
+                            onDeepSearch={handleDeepSearch}
+                            onAddCustomTrack={handleAddCustomTrack}
+                            onZoomCover={setLightbox}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  ))
+                )
+              ) : filteredTracks.length === 0 ? (
                 <div
                   style={{
                     textAlign: 'center',
@@ -558,6 +805,8 @@ export default function App() {
                 >
                   {tracks.length === 0
                     ? 'Scanning tracks — results will stream in right here...'
+                    : activeTab === 'unplayable'
+                    ? 'All exported tracks use live playable Deezer catalog IDs!'
                     : 'No tracks match this tab/filter.'}
                 </div>
               ) : (
@@ -565,7 +814,12 @@ export default function App() {
                   <TrackRow
                     key={`${track.playlistId}-${track.position}`}
                     track={track}
+                    duplicateInfo={dupAnalysis.byPosition.get(track.position)}
                     onSelectCandidate={handleSelectCandidate}
+                    onToggleExcluded={handleToggleExcluded}
+                    onDeepSearch={handleDeepSearch}
+                    onAddCustomTrack={handleAddCustomTrack}
+                    onJumpToDuplicates={() => setActiveTab('duplicates')}
                     onZoomCover={setLightbox}
                   />
                 ))
@@ -580,6 +834,7 @@ export default function App() {
           playlist={activePlaylist}
           tracks={tracks}
           onClose={() => setShowExport(false)}
+          onJumpToTab={(tab) => setActiveTab(tab)}
         />
       )}
 

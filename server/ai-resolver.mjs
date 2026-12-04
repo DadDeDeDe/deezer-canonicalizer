@@ -34,21 +34,26 @@ User rules (FOLLOW STRICTLY):
 1. Goal: Restore songs linked to compilations ("Greatest Hits", "Best Of", Various Artists, magazine/label compilations like "Kerrang! Anthems" or "Punk-O-Rama", streaming-era themed compilations like "Artist for the Oregon Trail Generation", or career anthologies like Bob Marley's "Legend" or CCR's "Chronicle") OR pre-release singles back to their CANONICAL ORIGINAL STUDIO ALBUM available in the candidate list.
 2. NEVER pick a streaming compilation, themed playlist-album, or "Best Of" as a canonical studio album.
 3. NEVER pick a candidate that changes the actual recording version (e.g., do NOT swap a Studio track to Live/Acoustic/Remix/Karaoke, and preserve deliberate re-recordings like "Taylor's Version").
-4. Bucket rules:
+4. Playability rule: Each candidate has a "playable" boolean (true = live playable track in user's region, false = stale/delisted/region-locked catalog ID that may be greyed out in Deezer).
+   - NEVER swap a playable track to an unplayable (playable: false) candidate.
+   - If the current track is playable: false and a playable: true version exists on the EXACT SAME studio album edition, pick the playable candidate as "auto_swap".
+   - If the current track is playable: false and the ONLY playable studio replacement is a Remaster, Deluxe, or different edition, pick the playable candidate as "needs_review" so the user can approve the cover/edition change.
+5. Bucket rules:
    - "already_canonical": Use this when:
-     (a) The current track is already on its original standard studio album (or original non-album single with no studio album in candidates), OR
-     (b) The current track is ALREADY on the best available studio release on Deezer (even if it is a Remaster or Deluxe edition, when NO cleaner non-remaster/non-deluxe original studio album exists in the candidate list — e.g., if the only other candidates are compilations or duplicate remasters, choose the current track and mark "already_canonical"!).
+     (a) The current track is playable AND already on its original standard studio album (or original non-album single with no studio album in candidates), OR
+     (b) The current track is playable AND ALREADY on the best available studio release on Deezer (even if it is a Remaster or Deluxe edition, when NO cleaner non-remaster/non-deluxe original studio album exists in the candidate list — e.g., if the only other candidates are compilations or duplicate remasters, choose the current track and mark "already_canonical"!).
    - "auto_swap": Use this when:
-     (a) The current track is unmistakably on a compilation/Greatest Hits/anthology/themed collection AND the standard original studio album is in the candidate list with high confidence, OR
-     (b) The current track is on a pre-release Single/EP AND the standard full studio album it belongs to is in the candidate list with high confidence.
-   - "needs_review": Use this ONLY when a real user preference choice exists between two distinct valid studio/soundtrack releases in the candidate list:
-     (a) Currently on a compilation, and the ONLY available studio album in candidates is a Remaster or Deluxe/Anniversary edition (user prefers to approve remaster/deluxe cover art manually).
-     (b) Currently on a Remaster or Deluxe edition, AND a distinct non-remaster/standard edition of the same album ALSO exists in candidates.
+     (a) The current track is unmistakably on a compilation/Greatest Hits/anthology/themed collection AND a playable standard original studio album is in the candidate list with high confidence, OR
+     (b) The current track is on a pre-release Single/EP AND a playable standard full studio album it belongs to is in the candidate list with high confidence, OR
+     (c) The current track is playable: false AND a playable: true version exists on the exact same studio album edition.
+   - "needs_review": Use this ONLY when a real user preference choice exists between two distinct valid studio/soundtrack releases in the candidate list, OR when repairing a playable: false track requires switching to a Remaster/Deluxe/different edition:
+     (a) Currently on a compilation, and the ONLY available playable studio album in candidates is a Remaster or Deluxe/Anniversary edition (user prefers to approve remaster/deluxe cover art manually).
+     (b) Currently on a Remaster or Deluxe edition, AND a distinct playable non-remaster/standard edition of the same album ALSO exists in candidates.
      (c) Movie/TV Soundtrack vs. studio album ambiguity.
      (d) Song appears on two different studio albums (e.g., an earlier recording vs. a later album re-recording like Green Day's "Welcome to Paradise" on "Kerplunk!" vs "Dookie").
      (e) Genuine low confidence or ambiguity.
-   - "no_match_found": Current track is on a compilation, and NO original studio release (not even a remaster/deluxe of it) exists in the candidate list.
-5. You MUST set chosen_candidate_index to an integer index from that track's candidates array (never invent an album not in candidates). If bucket is "already_canonical" or "no_match_found", chosen_candidate_index MUST be the index where is_current is true.
+   - "no_match_found": Current track is on a compilation (or is unplayable/delisted), and NO playable original studio release (not even a remaster/deluxe of it) exists in the candidate list.
+6. You MUST set chosen_candidate_index to an integer index from that track's candidates array (never invent an album not in candidates). If bucket is "already_canonical" or "no_match_found", chosen_candidate_index MUST be the index where is_current is true.
 
 Respond ONLY with valid JSON matching this exact structure:
 {
@@ -64,10 +69,12 @@ Respond ONLY with valid JSON matching this exact structure:
 }`;
 
 function buildCacheKey(item, provider, model) {
+  const currentUnplayable = item.current.readable === false;
   const sig = {
     artist: item.artistName,
     title: item.trackTitle,
     currentId: item.current.trackId,
+    ...(currentUnplayable ? { currentPlayable: false } : {}),
     candidates: item.candidates.slice(0, 8).map((c) => `${c.trackId}:${c.album.id}:${c.album.title}`),
   };
   const hash = crypto.createHash('sha1').update(JSON.stringify(sig)).digest('hex');
@@ -81,6 +88,7 @@ function buildCompactItem(item) {
     track: item.trackTitle,
     duration_sec: item.current.duration,
     current_album: item.current.album.title,
+    current_playable: item.current.readable !== false,
     current_deezer_date: item.current.album.releaseDate,
     current_record_type: item.current.album.recordType,
     heuristic_guess: {
@@ -91,6 +99,7 @@ function buildCompactItem(item) {
     candidates: item.candidates.slice(0, 8).map((c, idx) => ({
       index: idx,
       is_current: c.isCurrent,
+      playable: c.readable !== false,
       album_title: c.album.title,
       track_title: c.trackTitle,
       deezer_type: c.album.recordType,
@@ -266,6 +275,10 @@ export async function resolveBatchWithAi(items) {
     const reason = typeof dec.reason === 'string' && dec.reason.trim() ? dec.reason.trim() : item.reason;
 
     if (!chosen) continue;
+    // Hard safety guardrail: never let AI downgrade a playable track into a stale/unplayable ID
+    if (item.current.readable !== false && chosen.readable === false && !chosen.isCurrent) {
+      continue;
+    }
 
     setAiCache(cacheKey, cfg.provider, cfg.model, {
       chosen_candidate_index: idx,

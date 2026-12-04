@@ -130,9 +130,14 @@ export async function startPlaylistScan({ urlOrId, limit = null, resume = false 
   if (resume) {
     const backup = getPlaylistBackup(playlistId);
     if (backup) {
-      playlistData = JSON.parse(backup);
-      if (limit && playlistData.tracks.length > limit) {
-        playlistData.tracks = playlistData.tracks.slice(0, limit);
+      const parsed = JSON.parse(backup);
+      // If an older backup was truncated (e.g. pre-pagination 400-track cap), re-fetch the full list
+      const looksTruncated = !limit && parsed.nb_tracks && parsed.tracks.length < parsed.nb_tracks;
+      if (!looksTruncated) {
+        playlistData = parsed;
+        if (limit && playlistData.tracks.length > limit) {
+          playlistData.tracks = playlistData.tracks.slice(0, limit);
+        }
       }
     }
   }
@@ -241,7 +246,7 @@ async function runScanLoop(playlistData, donePositions, jobState) {
       const mbArtist = await getArtistReleaseGroups(artistName);
       if (mbArtist.fromCache) jobState.cacheHits++;
 
-      const { candidates, cacheHits: cHits } = await findDeezerCandidates(fullTrack, fullAlbum);
+      const { candidates, cacheHits: cHits } = await findDeezerCandidates(fullTrack, fullAlbum, mbArtist);
       jobState.cacheHits += cHits;
 
       const analysis = analyzeTrackHeuristic(fullTrack, candidates, mbArtist);
@@ -347,7 +352,9 @@ export async function rerunAiOnPlaylist(playlistId) {
   const candidatesForAi = tracks.filter(
     (t) =>
       !t.userOverridden &&
-      (t.bucket !== 'already_canonical' || (!t.current?.mb && t.candidates.length > 1))
+      (t.bucket !== 'already_canonical' ||
+        t.current?.readable === false ||
+        (!t.current?.mb && t.candidates.length > 1))
   );
 
   const jobState = {

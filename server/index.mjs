@@ -4,15 +4,20 @@ import http from 'node:http';
 import {
   ROOT_DIR,
   bulkApplyBucket,
+  bulkRepairStaleTracks,
+  bulkSetExcluded,
   deletePlaylist,
   getAllSettings,
   getCacheStats,
   getPlaylist,
   getPlaylistBackup,
+  getPlaylistTrack,
   getPlaylistTracks,
   listPlaylists,
+  mergeTrackCandidates,
   selectTrackCandidate,
   setSetting,
+  setTrackExcluded,
 } from './db.mjs';
 import {
   getActiveJobState,
@@ -21,7 +26,15 @@ import {
   scanEvents,
   startPlaylistScan,
 } from './scanner.mjs';
+import { hydrateAlbum, hydrateTrack, resolveTrackId } from './deezer.mjs';
+import { getArtistReleaseGroups } from './musicbrainz.mjs';
+import {
+  buildCandidateObject,
+  enrichSingleCandidate,
+  searchArtistDiscographyForTrack,
+} from './matcher.mjs';
 import { DEFAULT_MODELS, getActiveAiConfig } from './ai-resolver.mjs';
+import { analyzeDuplicates } from '../shared/duplicates.mjs';
 
 // Load optional .env file without extra dependencies
 const envPath = path.join(ROOT_DIR, '.env');
@@ -291,13 +304,116 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { ok: true, updated });
       }
 
+      if (method === 'POST' && subpath === 'bulk-exclude') {
+        const body = await readJsonBody(req);
+        const positions = Array.isArray(body.positions) ? body.positions : [];
+        const updated = bulkSetExcluded(playlistId, positions, body.excluded !== false);
+        return sendJson(res, 200, { ok: true, updated });
+      }
+
+      if (method === 'POST' && subpath === 'repair-stale') {
+        const body = await readJsonBody(req);
+        const mode = body.mode === 'best_playable' ? 'best_playable' : 'same_album';
+        const updated = bulkRepairStaleTracks(playlistId, mode);
+        return sendJson(res, 200, { ok: true, updated, mode });
+      }
+
       const trackMatch = subpath.match(/^tracks\/(\d+)$/);
       if (method === 'PATCH' && trackMatch) {
         const position = Number(trackMatch[1]);
         const body = await readJsonBody(req);
-        const chosen = selectTrackCandidate(playlistId, position, body.trackId, true);
-        if (!chosen) return sendJson(res, 404, { error: 'Track or candidate not found' });
-        return sendJson(res, 200, { ok: true, selected: chosen });
+        let chosen = null;
+        let excludedResult = null;
+
+        if (body.trackId !== undefined) {
+          chosen = selectTrackCandidate(playlistId, position, body.trackId, true);
+          if (!chosen) return sendJson(res, 404, { error: 'Track or candidate not found' });
+        }
+        if (typeof body.excluded === 'boolean') {
+          excludedResult = setTrackExcluded(playlistId, position, body.excluded);
+          if (!excludedResult) return sendJson(res, 404, { error: 'Track not found' });
+        }
+        if (!chosen && !excludedResult) {
+          return sendJson(res, 400, { error: 'Provide trackId and/or excluded' });
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          ...(chosen ? { selected: chosen } : {}),
+          ...(excludedResult ? { excluded: excludedResult.excluded } : {}),
+        });
+      }
+
+      const deepSearchMatch = subpath.match(/^tracks\/(\d+)\/deep-search$/);
+      if (method === 'POST' && deepSearchMatch) {
+        const position = Number(deepSearchMatch[1]);
+        const track = getPlaylistTrack(playlistId, position);
+        if (!track) return sendJson(res, 404, { error: 'Track not found' });
+
+        let fullTrack = {
+          id: track.originalTrackId,
+          title: track.trackTitle,
+          duration: track.current?.duration || 0,
+          artist: { name: track.artistName },
+        };
+        try {
+          const { data: hydrated } = await hydrateTrack(track.originalTrackId);
+          if (hydrated?.id) fullTrack = hydrated;
+        } catch {
+          // fallback to minimal track object (searchArtistDiscographyForTrack will lookup artist by name)
+        }
+
+        const mbArtist = await getArtistReleaseGroups(track.artistName);
+        const existingAlbumIds = new Set((track.candidates || []).map((c) => String(c.album?.id)));
+        const { candidates: foundRaw } = await searchArtistDiscographyForTrack(
+          fullTrack,
+          existingAlbumIds,
+          mbArtist,
+          { maxAlbums: 28 }
+        );
+
+        const enrichedNew = foundRaw.map((c) => enrichSingleCandidate(c, fullTrack, mbArtist));
+        const merged = mergeTrackCandidates(playlistId, position, enrichedNew);
+        return sendJson(res, 200, {
+          ok: true,
+          added: merged.addedCount,
+          candidates: merged.candidates,
+        });
+      }
+
+      const customTrackMatch = subpath.match(/^tracks\/(\d+)\/custom-track$/);
+      if (method === 'POST' && customTrackMatch) {
+        const position = Number(customTrackMatch[1]);
+        const track = getPlaylistTrack(playlistId, position);
+        if (!track) return sendJson(res, 404, { error: 'Track not found' });
+
+        const body = await readJsonBody(req);
+        const targetTrackId = await resolveTrackId(body.urlOrId);
+        const { data: customFull } = await hydrateTrack(targetTrackId);
+        if (!customFull?.id || customFull?.error) {
+          return sendJson(res, 400, {
+            error: customFull?.error?.message || `Could not load Deezer track ${targetTrackId}`,
+          });
+        }
+        const { data: customAlbum } = await hydrateAlbum(customFull.album?.id);
+        const mbArtist = await getArtistReleaseGroups(customFull.artist?.name || track.artistName);
+        const rawCand = buildCandidateObject(customFull, customAlbum, {
+          isCurrent: String(customFull.id) === String(track.originalTrackId),
+          fullTrack: customFull,
+        });
+        const enrichedCand = enrichSingleCandidate(
+          rawCand,
+          { title: track.trackTitle, duration: track.current?.duration || 0 },
+          mbArtist
+        );
+
+        const merged = mergeTrackCandidates(playlistId, position, [enrichedCand], {
+          selectTrackId: enrichedCand.trackId,
+        });
+        return sendJson(res, 200, {
+          ok: true,
+          selected: merged.selected,
+          candidates: merged.candidates,
+        });
       }
 
       const exportMatch = subpath.match(/^export\/([^/]+)$/);
@@ -306,10 +422,11 @@ const server = http.createServer(async (req, res) => {
         const playlist = getPlaylist(playlistId);
         if (!playlist) return sendJson(res, 404, { error: 'Playlist not found' });
         const tracks = getPlaylistTracks(playlistId);
+        const exportTracks = tracks.filter((t) => !t.excluded);
         const baseName = safeFilename(playlist.title);
 
         if (format === 'soundiiz-txt') {
-          const content = tracks
+          const content = exportTracks
             .map((t) => t.selected?.trackLink || `https://www.deezer.com/track/${t.selectedTrackId}`)
             .join('\n') + '\n';
           res.writeHead(200, {
@@ -324,7 +441,7 @@ const server = http.createServer(async (req, res) => {
         if (format === 'csv') {
           const rows = [
             'Title,Artist,Album,ISRC,DeezerURL',
-            ...tracks.map((t) =>
+            ...exportTracks.map((t) =>
               [
                 csvEscape(t.selected?.trackTitle || t.trackTitle),
                 csvEscape(t.artistName),
@@ -357,11 +474,14 @@ const server = http.createServer(async (req, res) => {
         }
 
         if (format === 'manual-md') {
-          const changed = tracks.filter((t) => t.selectedTrackId !== t.originalTrackId);
+          const changed = exportTracks.filter((t) => t.selectedTrackId !== t.originalTrackId);
+          const excludedList = tracks.filter((t) => t.excluded);
+          const { soundiizRiskPairs } = analyzeDuplicates(tracks);
+
           const lines = [
             `# Manual Swap Checklist: ${playlist.title}`,
             '',
-            `Changed tracks: **${changed.length}** of ${tracks.length}`,
+            `Exported tracks: **${exportTracks.length}** of ${tracks.length} (${changed.length} upgraded, ${excludedList.length} excluded)`,
             '',
             ...changed.map(
               (t) =>
@@ -369,6 +489,35 @@ const server = http.createServer(async (req, res) => {
             ),
             '',
           ];
+
+          if (soundiizRiskPairs.length > 0) {
+            lines.push(
+              '## Dual-Version Tracks to Double-Check After Soundiiz Import',
+              '',
+              'These kept tracks share the exact same Artist + Title across different releases. Soundiiz or Deezer playlist merging may skip the second version—verify both made it in:',
+              '',
+              ...soundiizRiskPairs.flatMap((pair) => [
+                `### ${pair.artistName} — ${pair.trackTitle}`,
+                ...pair.tracks.map(
+                  (t) =>
+                    `- [ ] #${t.position}: [**${t.selected?.album?.title || t.current?.album?.title}**](${t.selected?.trackLink || `https://www.deezer.com/track/${t.selectedTrackId}`})`
+                ),
+                '',
+              ])
+            );
+          }
+
+          if (excludedList.length > 0) {
+            lines.push(
+              '## Excluded Tracks (Skipped from Export)',
+              '',
+              ...excludedList.map(
+                (t) => `- #${t.position}: **${t.artistName} — ${t.trackTitle}** (*${t.selected?.album?.title || t.current?.album?.title}*)`
+              ),
+              ''
+            );
+          }
+
           res.writeHead(200, {
             'Content-Type': 'text/markdown; charset=utf-8',
             'Content-Disposition': `attachment; filename="${baseName}_swap_checklist.md"`,

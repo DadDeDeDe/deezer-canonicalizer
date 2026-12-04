@@ -1,12 +1,16 @@
 import React, { useMemo, useState } from 'react';
-import { Check, Copy, Download, ExternalLink, X } from 'lucide-react';
+import { AlertTriangle, Check, Copy, Download, ExternalLink, ShieldAlert, X } from 'lucide-react';
+import { analyzeDuplicates } from '../../../shared/duplicates.mjs';
 
-export default function ExportModal({ playlist, tracks, onClose }) {
+export default function ExportModal({ playlist, tracks, onClose, onJumpToTab }) {
   const [copiedId, setCopiedId] = useState(null);
 
+  const activeTracks = useMemo(() => tracks.filter((t) => !t.excluded), [tracks]);
+  const excludedCount = tracks.length - activeTracks.length;
+
   const allUrls = useMemo(
-    () => tracks.map((t) => t.selected?.trackLink || `https://www.deezer.com/track/${t.selectedTrackId}`),
-    [tracks]
+    () => activeTracks.map((t) => t.selected?.trackLink || `https://www.deezer.com/track/${t.selectedTrackId}`),
+    [activeTracks]
   );
 
   const chunks = useMemo(() => {
@@ -24,8 +28,24 @@ export default function ExportModal({ playlist, tracks, onClose }) {
   }, [allUrls]);
 
   const changedCount = useMemo(
-    () => tracks.filter((t) => String(t.selectedTrackId) !== String(t.originalTrackId)).length,
-    [tracks]
+    () => activeTracks.filter((t) => String(t.selectedTrackId) !== String(t.originalTrackId)).length,
+    [activeTracks]
+  );
+
+  const dupAnalysis = useMemo(() => analyzeDuplicates(tracks), [tracks]);
+  const remainingUnplayable = useMemo(
+    () => activeTracks.filter((t) => t.selected?.readable === false),
+    [activeTracks]
+  );
+  const unreviewedNeedsCall = useMemo(
+    () =>
+      activeTracks.filter(
+        (t) =>
+          t.bucket === 'needs_review' &&
+          !t.userOverridden &&
+          String(t.selectedTrackId) === String(t.originalTrackId)
+      ),
+    [activeTracks]
   );
 
   async function copyText(id, text) {
@@ -48,10 +68,137 @@ export default function ExportModal({ playlist, tracks, onClose }) {
 
         <div className="modal-body">
           <div className="callout">
-            <strong>Ready to apply {changedCount} album cover upgrades</strong> across{' '}
-            <strong>{tracks.length}</strong> tracks. Your original Deezer playlist stays completely
-            untouched!
+            <strong>
+              Ready to export {activeTracks.length} track{activeTracks.length === 1 ? '' : 's'}
+            </strong>{' '}
+            ({changedCount} upgrade{changedCount === 1 ? '' : 's'}
+            {excludedCount > 0 ? `, ${excludedCount} excluded` : ''}). Your original Deezer playlist
+            stays completely untouched!
           </div>
+
+          {unreviewedNeedsCall.length > 0 && (
+            <div className="callout callout-amber">
+              <div className="callout-row">
+                <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
+                  <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+                  <div>
+                    <strong>
+                      {unreviewedNeedsCall.length} track{unreviewedNeedsCall.length === 1 ? '' : 's'} in
+                      "Needs Your Call" {unreviewedNeedsCall.length === 1 ? 'has' : 'have'} not been
+                      changed yet
+                    </strong>{' '}
+                    (will export with their original album cover unless you pick one).
+                  </div>
+                </div>
+                {onJumpToTab && (
+                  <button
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      onClose();
+                      onJumpToTab('needs_review');
+                    }}
+                  >
+                    Review Pending
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {remainingUnplayable.length > 0 && (
+            <div className="callout callout-red">
+              <div className="callout-row">
+                <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
+                  <ShieldAlert size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+                  <div>
+                    <strong>
+                      {remainingUnplayable.length} exported track
+                      {remainingUnplayable.length === 1 ? '' : 's'} still use stale/unplayable Deezer IDs
+                    </strong>{' '}
+                    (may be greyed out in Deezer).
+                  </div>
+                </div>
+                {onJumpToTab && (
+                  <button
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      onClose();
+                      onJumpToTab('unplayable');
+                    }}
+                  >
+                    Review Unplayable
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {dupAnalysis.exactExtraPositions.length > 0 && (
+            <div className="callout callout-amber">
+              <div className="callout-row">
+                <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
+                  <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+                  <div>
+                    <strong>
+                      {dupAnalysis.exactExtraPositions.length} exact duplicate track
+                      {dupAnalysis.exactExtraPositions.length === 1 ? '' : 's'}
+                    </strong>{' '}
+                    still included (Soundiiz/Deezer will likely collapse them during import).
+                  </div>
+                </div>
+                {onJumpToTab && (
+                  <button
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      onClose();
+                      onJumpToTab('duplicates');
+                    }}
+                  >
+                    Review Duplicates
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {dupAnalysis.soundiizRiskPairs.length > 0 && (
+            <div className="callout callout-amber">
+              <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start', marginBottom: 8 }}>
+                <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+                <div>
+                  <strong>Dual-Version Soundiiz Heads-Up ({dupAnalysis.soundiizRiskPairs.length})</strong>
+                  <div style={{ fontSize: 12, marginTop: 3, opacity: 0.92 }}>
+                    These kept tracks share the exact same Artist + Title across different releases.
+                    Soundiiz or Deezer playlist merging sometimes skips the second copy — double-check
+                    these after importing:
+                  </div>
+                </div>
+              </div>
+              <div className="risk-list">
+                {dupAnalysis.soundiizRiskPairs.map((pair) => (
+                  <div key={pair.groupId} className="risk-item">
+                    <div className="risk-title">
+                      {pair.artistName} — {pair.trackTitle}
+                    </div>
+                    <div className="risk-links">
+                      {pair.tracks.map((t) => (
+                        <a
+                          key={t.position}
+                          href={t.selected?.trackLink || `https://www.deezer.com/track/${t.selectedTrackId}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="risk-link-pill"
+                        >
+                          #{t.position} {t.selected?.album?.title || t.current?.album?.title}{' '}
+                          <ExternalLink size={10} />
+                        </a>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           <div>
             <h4 style={{ margin: '0 0 8px', fontSize: 14 }}>

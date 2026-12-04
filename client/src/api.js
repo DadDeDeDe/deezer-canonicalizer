@@ -38,9 +38,33 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ trackId }),
     }),
+  setTrackExcluded: (playlistId, position, excluded) =>
+    apiFetch(`/api/playlists/${encodeURIComponent(playlistId)}/tracks/${position}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ excluded }),
+    }),
   bulkApply: (playlistId, bucket, mode) =>
     apiFetch(`/api/playlists/${encodeURIComponent(playlistId)}/bulk`, {
       method: 'POST',
       body: JSON.stringify({ bucket, mode }),
+    }),
+  bulkExclude: (playlistId, positions, excluded = true) =>
+    apiFetch(`/api/playlists/${encodeURIComponent(playlistId)}/bulk-exclude`, {
+      method: 'POST',
+      body: JSON.stringify({ positions, excluded }),
+    }),
+  repairStale: (playlistId, mode = 'same_album') =>
+    apiFetch(`/api/playlists/${encodeURIComponent(playlistId)}/repair-stale`, {
+      method: 'POST',
+      body: JSON.stringify({ mode }),
+    }),
+  deepSearchTrack: (playlistId, position) =>
+    apiFetch(`/api/playlists/${encodeURIComponent(playlistId)}/tracks/${position}/deep-search`, {
+      method: 'POST',
+    }),
+  addCustomTrack: (playlistId, position, urlOrId) =>
+    apiFetch(`/api/playlists/${encodeURIComponent(playlistId)}/tracks/${position}/custom-track`, {
+      method: 'POST',
+      body: JSON.stringify({ urlOrId }),
     }),
 };

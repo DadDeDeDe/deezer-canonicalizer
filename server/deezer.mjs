@@ -90,21 +90,32 @@ export async function fetchPlaylistFull(playlistId, { limit = null } = {}) {
   }
 
   const tracks = [];
-  let pageData = playlist.tracks?.data || [];
-  let nextUrl = playlist.tracks?.next || null;
+  const pageSize = limit ? Math.min(100, limit) : 100;
+  let nextUrl = `/playlist/${playlistId}/tracks?index=0&limit=${pageSize}`;
+  const seenUrls = new Set();
 
-  for (const t of pageData) {
-    tracks.push(t);
-    if (limit && tracks.length >= limit) break;
-  }
+  while (nextUrl && !seenUrls.has(nextUrl) && (!limit || tracks.length < limit)) {
+    seenUrls.add(nextUrl);
+    const { data: page } = await deezerGet(nextUrl, { bypassCache: true });
+    if (page?.error) {
+      throw new Error(`Deezer API error (${page.error.code}): ${page.error.message}`);
+    }
+    const items = page?.data || [];
+    if (items.length === 0) break;
 
-  while (nextUrl && (!limit || tracks.length < limit)) {
-    const { data: nextPage } = await deezerGet(nextUrl, { bypassCache: true });
-    for (const t of nextPage?.data || []) {
+    for (const t of items) {
       tracks.push(t);
       if (limit && tracks.length >= limit) break;
     }
-    nextUrl = nextPage?.next || null;
+    nextUrl = page?.next || null;
+  }
+
+  // Defensive fallback if /tracks returned empty despite embedded tracks existing
+  if (tracks.length === 0 && Array.isArray(playlist.tracks?.data)) {
+    for (const t of playlist.tracks.data) {
+      tracks.push(t);
+      if (limit && tracks.length >= limit) break;
+    }
   }
 
   return {
@@ -112,7 +123,7 @@ export async function fetchPlaylistFull(playlistId, { limit = null } = {}) {
     title: playlist.title,
     creator: playlist.creator?.name || 'Unknown',
     picture_medium: playlist.picture_medium || playlist.picture || '',
-    nb_tracks: playlist.nb_tracks || tracks.length,
+    nb_tracks: Math.max(Number(playlist.nb_tracks || 0), tracks.length),
     link: playlist.link || `https://www.deezer.com/playlist/${playlist.id}`,
     tracks,
   };
@@ -126,7 +137,38 @@ export async function hydrateAlbum(albumId) {
   return deezerGet(`/album/${albumId}`);
 }
 
+export async function fetchArtistAlbums(artistId, limit = 100) {
+  return deezerGet(`/artist/${artistId}/albums?limit=${limit}`);
+}
+
+export async function searchDeezerArtists(query, limit = 5) {
+  const q = encodeURIComponent(query);
+  return deezerGet(`/search/artist?q=${q}&limit=${limit}`);
+}
+
 export async function searchDeezerTracks(query, limit = 25) {
   const q = encodeURIComponent(query);
   return deezerGet(`/search?q=${q}&limit=${limit}`);
+}
+
+export async function resolveTrackId(input) {
+  const trimmed = String(input || '').trim();
+  if (!trimmed) throw new Error('Please provide a Deezer track URL or ID.');
+  if (/^\d+$/.test(trimmed)) return trimmed;
+
+  const direct = trimmed.match(/track\/(\d+)/i);
+  if (direct) return direct[1];
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    const res = await fetch(trimmed, {
+      redirect: 'follow',
+      headers: { 'User-Agent': USER_AGENT },
+    });
+    const finalUrl = res.url || '';
+    const redirectMatch = finalUrl.match(/track\/(\d+)/i);
+    if (redirectMatch) return redirectMatch[1];
+    throw new Error(`Could not find a Deezer track ID in link: ${finalUrl}`);
+  }
+
+  throw new Error(`Invalid Deezer track URL or ID: "${trimmed}"`);
 }

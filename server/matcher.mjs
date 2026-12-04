@@ -1,4 +1,10 @@
-import { hydrateAlbum, searchDeezerTracks } from './deezer.mjs';
+import {
+  fetchArtistAlbums,
+  hydrateAlbum,
+  hydrateTrack,
+  searchDeezerArtists,
+  searchDeezerTracks,
+} from './deezer.mjs';
 import { matchReleaseGroup, normalizeName, stripEditionNoise } from './musicbrainz.mjs';
 
 const VARIANT_PATTERNS = [
@@ -121,11 +127,12 @@ export function classifyAlbumFlags(album, trackTitle, rawMbRg) {
 
   const isDeluxe = DELUXE_PATTERNS.some((re) => re.test(title));
 
+  const nbTracks = Number(album?.nbTracks ?? album?.nb_tracks ?? 0);
+  const isFullLengthDeezerAlbum = recordType === 'album' && nbTracks >= 6;
   const isSingleOrEp =
     recordType === 'single' ||
     recordType === 'ep' ||
-    mbPrimary === 'single' ||
-    mbPrimary === 'ep';
+    (!isFullLengthDeezerAlbum && (mbPrimary === 'single' || mbPrimary === 'ep'));
 
   const isStudioAlbum =
     !isCompilation &&
@@ -146,7 +153,190 @@ export function classifyAlbumFlags(album, trackTitle, rawMbRg) {
   };
 }
 
-export async function findDeezerCandidates(fullTrack, fullAlbum) {
+function titlesMatchLoose(candBaseTitle, baseTitle) {
+  if (!candBaseTitle || !baseTitle) return false;
+  return (
+    candBaseTitle === baseTitle ||
+    (baseTitle.length >= 4 && candBaseTitle.startsWith(baseTitle)) ||
+    (candBaseTitle.length >= 4 && baseTitle.startsWith(candBaseTitle))
+  );
+}
+
+export function buildCandidateObject(cand, albumDetails, { isCurrent = false, fullTrack = null } = {}) {
+  const isNegativeId = Number(cand.id) < 0;
+  const readable = !isNegativeId && cand.readable !== false;
+  const countries =
+    isCurrent && Array.isArray(fullTrack?.available_countries)
+      ? fullTrack.available_countries.length
+      : Array.isArray(cand.available_countries)
+      ? cand.available_countries.length
+      : null;
+
+  return {
+    trackId: String(cand.id),
+    trackTitle: cand.title,
+    trackLink: cand.link || `https://www.deezer.com/track/${cand.id}`,
+    duration: cand.duration || 0,
+    explicit: Boolean(cand.explicit_lyrics),
+    readable,
+    isNegativeId,
+    availableCountriesCount: countries,
+    isCurrent,
+    isrc: (isCurrent ? fullTrack?.isrc : cand.isrc) || '',
+    album: {
+      id: String(albumDetails?.id || cand.album?.id || ''),
+      title: albumDetails?.title || cand.album?.title || 'Unknown Album',
+      recordType: albumDetails?.record_type || cand.album?.record_type || 'unknown',
+      releaseDate: albumDetails?.release_date || cand.album?.release_date || '',
+      nbTracks: albumDetails?.nb_tracks || cand.album?.nb_tracks || null,
+      label: albumDetails?.label || '',
+      coverMedium: albumDetails?.cover_medium || cand.album?.cover_medium || '',
+      coverBig:
+        albumDetails?.cover_big ||
+        cand.album?.cover_big ||
+        albumDetails?.cover_medium ||
+        cand.album?.cover_medium ||
+        '',
+      artistName: albumDetails?.artist?.name || cand.artist?.name || '',
+    },
+  };
+}
+
+export function enrichSingleCandidate(cand, referenceTrack, mbArtist) {
+  const currentVariants = detectVariants(referenceTrack.title || referenceTrack.trackTitle || '');
+  const currentDuration = referenceTrack.duration || 0;
+  const rawMbRg = matchReleaseGroup(cand.album?.title, mbArtist?.releaseGroups || [], {
+    recordType: cand.album?.recordType,
+    nbTracks: cand.album?.nbTracks,
+  });
+  const mb = readMbRg(rawMbRg);
+  const flags = classifyAlbumFlags(cand.album, cand.trackTitle, mb);
+  const candVariants = detectVariants(cand.trackTitle);
+  const durationDiff = Math.abs((cand.duration || 0) - currentDuration);
+  const variantMismatch =
+    currentVariants.some((v) => !candVariants.includes(v)) ||
+    candVariants.some((v) => !currentVariants.includes(v));
+  const isNegativeId = Boolean(cand.isNegativeId) || Number(cand.trackId) < 0;
+  const readable = !isNegativeId && cand.readable !== false;
+
+  return {
+    ...cand,
+    readable,
+    isNegativeId,
+    mb,
+    flags,
+    variants: candVariants,
+    variantMismatch,
+    durationDiff,
+  };
+}
+
+/**
+ * Fallback discovery: inspect the artist's Deezer studio albums directly when track search
+ * omits an album cut (e.g., Linkin Park "Waiting for the End" on "A Thousand Suns").
+ */
+export async function searchArtistDiscographyForTrack(
+  fullTrack,
+  existingAlbumIds = new Set(),
+  mbArtist = null,
+  { maxAlbums = 18 } = {}
+) {
+  const artistName = fullTrack.artist?.name || '';
+  const normArtist = normalizeName(artistName);
+  const baseTitle = stripEditionNoise(fullTrack.title);
+  if (!baseTitle) return { candidates: [], cacheHits: 0, totalCalls: 0 };
+
+  let cacheHits = 0;
+  let totalCalls = 0;
+
+  let artistId = fullTrack.artist?.id ? String(fullTrack.artist.id) : null;
+  if (!artistId && artistName) {
+    try {
+      const { data: aSearch, fromCache } = await searchDeezerArtists(artistName, 5);
+      if (fromCache) cacheHits++;
+      totalCalls++;
+      const exact = (aSearch?.data || []).find((a) => normalizeName(a.name) === normArtist);
+      artistId = exact?.id ? String(exact.id) : aSearch?.data?.[0]?.id ? String(aSearch.data[0].id) : null;
+    } catch {
+      return { candidates: [], cacheHits, totalCalls };
+    }
+  }
+  if (!artistId) return { candidates: [], cacheHits, totalCalls };
+
+  let albumsList = [];
+  try {
+    const { data: albRes, fromCache } = await fetchArtistAlbums(artistId, 100);
+    if (fromCache) cacheHits++;
+    totalCalls++;
+    albumsList = albRes?.data || [];
+  } catch {
+    return { candidates: [], cacheHits, totalCalls };
+  }
+
+  // Filter to full studio albums not already present in candidates
+  const mbStudioSet = new Set(
+    (mbArtist?.releaseGroups || [])
+      .filter(
+        (rg) =>
+          (rg.primaryType || '').toLowerCase() === 'album' &&
+          !(rg.secondaryTypes || []).some((s) => /compilation|live/i.test(s))
+      )
+      .map((rg) => rg.normTitle)
+  );
+
+  const eligible = albumsList
+    .filter((a) => {
+      if (!a?.id || existingAlbumIds.has(String(a.id))) return false;
+      const rt = (a.record_type || '').toLowerCase();
+      if (rt && rt !== 'album') return false;
+      if (COMPILATION_TITLE_PATTERNS.some((re) => re.test(a.title || ''))) return false;
+      if (LIVE_ALBUM_PATTERNS.some((re) => re.test(a.title || ''))) return false;
+      return true;
+    })
+    .map((a) => {
+      const normTitle = stripEditionNoise(a.title || '');
+      const isMbStudio = mbStudioSet.has(normTitle);
+      const isDeluxeOrRemaster =
+        REMASTER_PATTERNS.some((re) => re.test(a.title || '')) ||
+        DELUXE_PATTERNS.some((re) => re.test(a.title || ''));
+      return { album: a, priority: (isMbStudio ? 10 : 0) + (isDeluxeOrRemaster ? 0 : 3) };
+    })
+    .sort((a, b) => b.priority - a.priority)
+    .slice(0, maxAlbums);
+
+  const found = [];
+  const seenTrackIds = new Set([String(fullTrack.id)]);
+
+  for (const { album } of eligible) {
+    try {
+      const { data: fullAlb, fromCache: aCache } = await hydrateAlbum(album.id);
+      if (aCache) cacheHits++;
+      totalCalls++;
+      const albTracks = fullAlb?.tracks?.data || [];
+      const match = albTracks.find((t) => titlesMatchLoose(stripEditionNoise(t.title), baseTitle));
+      if (!match || seenTrackIds.has(String(match.id))) continue;
+      seenTrackIds.add(String(match.id));
+
+      let hydrated = match;
+      try {
+        const { data: tFull, fromCache: tCache } = await hydrateTrack(match.id);
+        if (tCache) cacheHits++;
+        totalCalls++;
+        if (tFull?.id) hydrated = tFull;
+      } catch {
+        // non-fatal, fall back to album track item
+      }
+
+      found.push(buildCandidateObject(hydrated, fullAlb, { isCurrent: false }));
+    } catch {
+      // skip individual album fetch failures
+    }
+  }
+
+  return { candidates: found, cacheHits, totalCalls };
+}
+
+export async function findDeezerCandidates(fullTrack, fullAlbum, mbArtist = null) {
   const artistName = fullTrack.artist?.name || '';
   const baseTitle = stripEditionNoise(fullTrack.title);
   const normArtist = normalizeName(artistName);
@@ -186,21 +376,20 @@ export async function findDeezerCandidates(fullTrack, fullAlbum) {
         (candArtist.length >= 3 && normArtist.includes(candArtist));
       if (!artistMatches) continue;
 
-      const titleMatches =
-        candBaseTitle === baseTitle ||
-        (baseTitle.length >= 4 && candBaseTitle.startsWith(baseTitle)) ||
-        (candBaseTitle.length >= 4 && baseTitle.startsWith(candBaseTitle));
-      if (!titleMatches) continue;
+      if (!titlesMatchLoose(candBaseTitle, baseTitle)) continue;
     }
 
     const albumId = String(cand.album.id);
-    if (!byAlbumId.has(albumId) || String(cand.id) === String(fullTrack.id)) {
-      byAlbumId.set(albumId, cand);
+    const isCurrent = String(cand.id) === String(fullTrack.id);
+    const candReadable = cand.readable !== false && Number(cand.id) > 0;
+    const dedupeKey = `${albumId}:${candReadable ? 'live' : 'stale'}`;
+    if (!byAlbumId.has(dedupeKey) || isCurrent) {
+      byAlbumId.set(dedupeKey, cand);
     }
   }
 
   const hydratedCandidates = [];
-  const entries = Array.from(byAlbumId.values()).slice(0, 14);
+  const entries = Array.from(byAlbumId.values()).slice(0, 16);
 
   for (const cand of entries) {
     let albumDetails = fullAlbum;
@@ -211,31 +400,35 @@ export async function findDeezerCandidates(fullTrack, fullAlbum) {
       totalCalls++;
     }
 
-    hydratedCandidates.push({
-      trackId: String(cand.id),
-      trackTitle: cand.title,
-      trackLink: cand.link || `https://www.deezer.com/track/${cand.id}`,
-      duration: cand.duration || 0,
-      explicit: Boolean(cand.explicit_lyrics),
-      isCurrent: String(cand.id) === String(fullTrack.id),
-      isrc: String(cand.id) === String(fullTrack.id) ? fullTrack.isrc || '' : '',
-      album: {
-        id: String(cand.album.id),
-        title: albumDetails?.title || cand.album.title || 'Unknown Album',
-        recordType: albumDetails?.record_type || 'unknown',
-        releaseDate: albumDetails?.release_date || '',
-        nbTracks: albumDetails?.nb_tracks || null,
-        label: albumDetails?.label || '',
-        coverMedium: albumDetails?.cover_medium || cand.album.cover_medium || '',
-        coverBig:
-          albumDetails?.cover_big ||
-          cand.album.cover_big ||
-          albumDetails?.cover_medium ||
-          cand.album.cover_medium ||
-          '',
-        artistName: albumDetails?.artist?.name || cand.artist?.name || '',
-      },
+    const isCurrent = String(cand.id) === String(fullTrack.id);
+    hydratedCandidates.push(buildCandidateObject(cand, albumDetails, { isCurrent, fullTrack }));
+  }
+
+  // Automatic Artist Discography Fallback:
+  // If track search returned NO playable clean studio album (e.g., only singles/compilations/live),
+  // inspect the artist's studio albums directly so hidden cuts like "Waiting for the End" on "A Thousand Suns" are found!
+  const hasPlayableStudioAlbum = hydratedCandidates.some((c) => {
+    if (c.readable === false) return false;
+    const rawMb = matchReleaseGroup(c.album?.title, mbArtist?.releaseGroups || [], {
+      recordType: c.album?.recordType,
+      nbTracks: c.album?.nbTracks,
     });
+    const flags = classifyAlbumFlags(c.album, c.trackTitle, rawMb);
+    return flags.isStudioAlbum && !flags.isCompilation && !flags.isLiveAlbum && !flags.isSingleOrEp;
+  });
+
+  if (!hasPlayableStudioAlbum && fullTrack.artist?.id) {
+    const existingAlbumIds = new Set(hydratedCandidates.map((c) => String(c.album?.id)));
+    const discog = await searchArtistDiscographyForTrack(fullTrack, existingAlbumIds, mbArtist, {
+      maxAlbums: 18,
+    });
+    cacheHits += discog.cacheHits;
+    totalCalls += discog.totalCalls;
+    for (const extra of discog.candidates) {
+      if (!hydratedCandidates.some((c) => String(c.trackId) === String(extra.trackId))) {
+        hydratedCandidates.push(extra);
+      }
+    }
   }
 
   return { candidates: hydratedCandidates, cacheHits, totalCalls };
@@ -251,29 +444,7 @@ export function effectiveDate(cand) {
 }
 
 export function analyzeTrackHeuristic(fullTrack, candidates, mbArtist) {
-  const currentVariants = detectVariants(fullTrack.title);
-  const currentDuration = fullTrack.duration || 0;
-
-  const enriched = candidates.map((cand) => {
-    const rawMbRg = matchReleaseGroup(cand.album.title, mbArtist?.releaseGroups || []);
-    const mb = readMbRg(rawMbRg);
-    const flags = classifyAlbumFlags(cand.album, cand.trackTitle, mb);
-    const candVariants = detectVariants(cand.trackTitle);
-    const durationDiff = Math.abs((cand.duration || 0) - currentDuration);
-
-    const variantMismatch =
-      currentVariants.some((v) => !candVariants.includes(v)) ||
-      candVariants.some((v) => !currentVariants.includes(v));
-
-    return {
-      ...cand,
-      mb,
-      flags,
-      variants: candVariants,
-      variantMismatch,
-      durationDiff,
-    };
-  });
+  const enriched = candidates.map((cand) => enrichSingleCandidate(cand, fullTrack, mbArtist));
 
   const currentCand = enriched.find((c) => c.isCurrent) || enriched[0];
   const compatible = enriched.filter((c) => !c.variantMismatch && c.durationDiff <= 15);
@@ -281,6 +452,7 @@ export function analyzeTrackHeuristic(fullTrack, candidates, mbArtist) {
 
   function rankScore(c) {
     let score = 0;
+    if (c.readable !== false) score += 45;
     if (c.flags.isStudioAlbum) score += 100;
     if (!c.flags.isCompilation) score += 50;
     if (!c.flags.isLiveAlbum) score += 30;
@@ -299,7 +471,12 @@ export function analyzeTrackHeuristic(fullTrack, candidates, mbArtist) {
   const incompatible = enriched.filter((c) => !pool.includes(c));
   const allSorted = [...sortedCompatible, ...incompatible];
 
-  const best = sortedCompatible[0];
+  // Never recommend downgrading a playable track into a stale/unplayable candidate
+  const playableCompatible = sortedCompatible.filter((c) => c.readable !== false);
+  const best =
+    currentCand.readable !== false
+      ? playableCompatible[0] || currentCand
+      : sortedCompatible[0];
   const currentFlags = currentCand.flags;
   const bestFlags = best.flags;
 
@@ -308,13 +485,81 @@ export function analyzeTrackHeuristic(fullTrack, candidates, mbArtist) {
   const hasMultipleAlbums = sortedCompatible.length > 1;
   let needsAi = false;
 
+  const sameExactEdition = (a, b) =>
+    normalizeName(a.album?.title) === normalizeName(b.album?.title) &&
+    Boolean(a.flags?.isRemaster) === Boolean(b.flags?.isRemaster) &&
+    Boolean(a.flags?.isDeluxe) === Boolean(b.flags?.isDeluxe);
+
+  // ---- Stale / Unplayable Track Repair ----
+  if (currentCand.readable === false) {
+    const playableAlts = playableCompatible.filter((c) => !c.isCurrent);
+    if (playableAlts.length === 0) {
+      return {
+        bucket: 'no_match_found',
+        confidence: 'medium',
+        recommended: currentCand,
+        current: currentCand,
+        reason: currentCand.isNegativeId
+          ? `Track uses a deleted/local placeholder ID (${currentCand.trackId}) and no playable replacement was found on Deezer.`
+          : `Current track ID on "${currentCand.album.title}" is delisted/unplayable on Deezer, and no playable replacement was found.`,
+        candidates: allSorted,
+        needsAi: false,
+      };
+    }
+
+    const bestPlayable = playableAlts[0];
+    const bpFlags = bestPlayable.flags;
+
+    // 1. Same exact studio album edition -> safe auto-repair to live playable ID (same cover art)
+    if (currentFlags.isStudioAlbum && sameExactEdition(currentCand, bestPlayable)) {
+      return {
+        bucket: 'auto_swap',
+        confidence: 'high',
+        recommended: bestPlayable,
+        current: currentCand,
+        reason: `Current track ID is stale/unplayable on Deezer — auto-repairing to live playable ID on "${bestPlayable.album.title}".`,
+        candidates: allSorted,
+        needsAi: false,
+      };
+    }
+
+    // 2. Stale compilation or single -> clean playable original studio album = auto_swap
+    if (
+      (currentFlags.isCompilation || currentFlags.isSingleOrEp) &&
+      bpFlags.isStudioAlbum &&
+      !bpFlags.isRemaster &&
+      !bpFlags.isDeluxe
+    ) {
+      return {
+        bucket: 'auto_swap',
+        confidence: 'high',
+        recommended: bestPlayable,
+        current: currentCand,
+        reason: `Stale/unplayable ${currentFlags.isCompilation ? 'compilation' : 'single'} "${currentCand.album.title}" → live playable studio album "${bestPlayable.album.title}" (${effectiveDate(bestPlayable)}).`,
+        candidates: allSorted,
+        needsAi: playableAlts.length > 2,
+      };
+    }
+
+    // 3. Stale studio album -> only playable match is remaster/deluxe or different album = needs_review
+    return {
+      bucket: 'needs_review',
+      confidence: 'medium',
+      recommended: bestPlayable,
+      current: currentCand,
+      reason: `Current track ID on "${currentCand.album.title}" is stale/unplayable on Deezer (may be greyed out); playable replacement available on "${bestPlayable.album.title}" (${effectiveDate(bestPlayable)}).`,
+      candidates: allSorted,
+      needsAi: true,
+    };
+  }
+
   if (
     currentFlags.isStudioAlbum &&
     !currentFlags.isRemaster &&
     !currentFlags.isDeluxe &&
     !currentFlags.isSoundtrack
   ) {
-    const olderStudio = sortedCompatible.find(
+    const olderStudio = playableCompatible.find(
       (c) =>
         !c.isCurrent &&
         c.flags.isStudioAlbum &&

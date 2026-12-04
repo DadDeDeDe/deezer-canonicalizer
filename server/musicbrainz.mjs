@@ -129,17 +129,43 @@ export async function getArtistReleaseGroups(artistName) {
   }
 }
 
-export function matchReleaseGroup(albumTitle, releaseGroups) {
+export function matchReleaseGroup(albumTitle, releaseGroups, { recordType = '', nbTracks = null } = {}) {
   if (!releaseGroups?.length || !albumTitle) return null;
   const targetExact = normalizeName(albumTitle);
   const targetClean = stripEditionNoise(albumTitle);
+  const rt = String(recordType || '').toLowerCase();
+  const trackCount = Number(nbTracks || 0);
+  const expectAlbum = rt === 'album' || (trackCount >= 6 && rt !== 'single' && rt !== 'ep');
+  const expectSingleOrEp = rt === 'single' || rt === 'ep' || (trackCount > 0 && trackCount <= 3);
 
-  let match = releaseGroups.find((rg) => normalizeName(rg.title) === targetExact);
-  if (match) return match;
+  function pickBest(matches) {
+    if (!matches.length) return null;
+    if (matches.length === 1) return matches[0];
+    if (expectAlbum) {
+      const studioAlb = matches.find(
+        (rg) =>
+          (rg.primaryType || '').toLowerCase() === 'album' &&
+          !(rg.secondaryTypes || []).some((s) => /compilation|live/i.test(s))
+      );
+      if (studioAlb) return studioAlb;
+      const anyAlb = matches.find((rg) => (rg.primaryType || '').toLowerCase() === 'album');
+      if (anyAlb) return anyAlb;
+    } else if (expectSingleOrEp) {
+      const singleOrEp = matches.find((rg) => {
+        const pt = (rg.primaryType || '').toLowerCase();
+        return pt === 'single' || pt === 'ep';
+      });
+      if (singleOrEp) return singleOrEp;
+    }
+    return matches[0];
+  }
+
+  const exactMatches = releaseGroups.filter((rg) => normalizeName(rg.title) === targetExact);
+  if (exactMatches.length) return pickBest(exactMatches);
 
   if (targetClean) {
-    match = releaseGroups.find((rg) => rg.normTitle === targetClean);
-    if (match) return match;
+    const cleanMatches = releaseGroups.filter((rg) => rg.normTitle === targetClean);
+    if (cleanMatches.length) return pickBest(cleanMatches);
   }
 
   return null;

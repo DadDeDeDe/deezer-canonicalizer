@@ -79,6 +79,12 @@ db.exec(`
     ON playlist_tracks (playlist_id, bucket);
 `);
 
+// Safe additive migrations for existing databases
+const trackCols = db.prepare('PRAGMA table_info(playlist_tracks)').all();
+if (!trackCols.some((c) => c.name === 'excluded')) {
+  db.exec('ALTER TABLE playlist_tracks ADD COLUMN excluded INTEGER NOT NULL DEFAULT 0');
+}
+
 // ---- HTTP Cache ----
 const stmtGetHttp = db.prepare('SELECT payload FROM http_cache WHERE cache_key = ?');
 const stmtSetHttp = db.prepare(
@@ -206,7 +212,8 @@ const stmtListPlaylists = db.prepare(`
     (SELECT COUNT(*) FROM playlist_tracks t WHERE t.playlist_id = p.id AND t.bucket = 'needs_review') AS needs_review_count,
     (SELECT COUNT(*) FROM playlist_tracks t WHERE t.playlist_id = p.id AND t.bucket = 'already_canonical') AS canonical_count,
     (SELECT COUNT(*) FROM playlist_tracks t WHERE t.playlist_id = p.id AND t.bucket = 'no_match_found') AS no_match_count,
-    (SELECT COUNT(*) FROM playlist_tracks t WHERE t.playlist_id = p.id AND t.selected_track_id != t.original_track_id) AS changed_count
+    (SELECT COUNT(*) FROM playlist_tracks t WHERE t.playlist_id = p.id AND t.excluded = 0 AND t.selected_track_id != t.original_track_id) AS changed_count,
+    (SELECT COUNT(*) FROM playlist_tracks t WHERE t.playlist_id = p.id AND t.excluded = 1) AS excluded_count
   FROM playlists p
   ORDER BY p.updated_at DESC
 `);
@@ -282,31 +289,153 @@ const stmtGetTracks = db.prepare(`
   ORDER BY position ASC
 `);
 
+function enrichCandidatePlayability(cand, cacheMemo) {
+  if (!cand || typeof cand !== 'object') return cand;
+  if (cand.readable !== undefined && cand.isNegativeId !== undefined) return cand;
+
+  const idStr = String(cand.trackId ?? '');
+  const isNegativeId = Number(idStr) < 0;
+  if (isNegativeId) {
+    return { ...cand, readable: false, isNegativeId: true, availableCountriesCount: 0 };
+  }
+
+  let cachedTrack;
+  if (cacheMemo.has(idStr)) {
+    cachedTrack = cacheMemo.get(idStr);
+  } else {
+    cachedTrack = getHttpCache(`https://api.deezer.com/track/${idStr}`);
+    cacheMemo.set(idStr, cachedTrack);
+  }
+
+  if (cachedTrack && typeof cachedTrack === 'object') {
+    const readable = cachedTrack.readable !== false;
+    const availableCountriesCount = Array.isArray(cachedTrack.available_countries)
+      ? cachedTrack.available_countries.length
+      : null;
+    return {
+      ...cand,
+      readable,
+      isNegativeId: false,
+      availableCountriesCount: cand.availableCountriesCount ?? availableCountriesCount,
+    };
+  }
+
+  // Non-current search candidates from Deezer Search are live/playable unless explicitly false
+  return {
+    ...cand,
+    readable: cand.readable !== false,
+    isNegativeId: false,
+  };
+}
+
 export function getPlaylistTracks(playlistId) {
-  return stmtGetTracks.all(String(playlistId)).map((r) => ({
+  const cacheMemo = new Map();
+  return stmtGetTracks.all(String(playlistId)).map((r) => {
+    const current = enrichCandidatePlayability(JSON.parse(r.current_json), cacheMemo);
+    const recommended = enrichCandidatePlayability(JSON.parse(r.recommended_json), cacheMemo);
+    const selected = enrichCandidatePlayability(JSON.parse(r.selected_json), cacheMemo);
+    const candidates = JSON.parse(r.candidates_json).map((c) =>
+      enrichCandidatePlayability(c, cacheMemo)
+    );
+    return {
+      playlistId: r.playlist_id,
+      position: r.position,
+      originalTrackId: r.original_track_id,
+      artistName: r.artist_name,
+      trackTitle: r.track_title,
+      originalIsrc: r.original_isrc,
+      current,
+      recommended,
+      selectedTrackId: r.selected_track_id,
+      selected,
+      candidates,
+      bucket: r.bucket,
+      confidence: r.confidence,
+      reason: r.reason,
+      resolverSource: r.resolver_source,
+      userOverridden: Boolean(r.user_overridden),
+      excluded: Boolean(r.excluded),
+      updatedAt: r.updated_at,
+    };
+  });
+}
+
+const stmtGetTrackAtPos = db.prepare(
+  'SELECT * FROM playlist_tracks WHERE playlist_id = ? AND position = ?'
+);
+
+export function getPlaylistTrack(playlistId, position) {
+  const r = stmtGetTrackAtPos.get(String(playlistId), Number(position));
+  if (!r) return null;
+  const cacheMemo = new Map();
+  return {
     playlistId: r.playlist_id,
     position: r.position,
     originalTrackId: r.original_track_id,
     artistName: r.artist_name,
     trackTitle: r.track_title,
     originalIsrc: r.original_isrc,
-    current: JSON.parse(r.current_json),
-    recommended: JSON.parse(r.recommended_json),
+    current: enrichCandidatePlayability(JSON.parse(r.current_json), cacheMemo),
+    recommended: enrichCandidatePlayability(JSON.parse(r.recommended_json), cacheMemo),
     selectedTrackId: r.selected_track_id,
-    selected: JSON.parse(r.selected_json),
-    candidates: JSON.parse(r.candidates_json),
+    selected: enrichCandidatePlayability(JSON.parse(r.selected_json), cacheMemo),
+    candidates: JSON.parse(r.candidates_json).map((c) => enrichCandidatePlayability(c, cacheMemo)),
     bucket: r.bucket,
     confidence: r.confidence,
     reason: r.reason,
     resolverSource: r.resolver_source,
     userOverridden: Boolean(r.user_overridden),
+    excluded: Boolean(r.excluded),
     updatedAt: r.updated_at,
-  }));
+  };
 }
 
-const stmtGetTrackAtPos = db.prepare(
-  'SELECT * FROM playlist_tracks WHERE playlist_id = ? AND position = ?'
-);
+const stmtUpdateCandidates = db.prepare(`
+  UPDATE playlist_tracks
+  SET candidates_json = ?, updated_at = ?
+  WHERE playlist_id = ? AND position = ?
+`);
+
+export function mergeTrackCandidates(playlistId, position, newCandidates = [], { selectTrackId = null } = {}) {
+  const row = stmtGetTrackAtPos.get(String(playlistId), Number(position));
+  if (!row) return null;
+
+  const existing = JSON.parse(row.candidates_json);
+  const byId = new Map(existing.map((c) => [String(c.trackId), c]));
+  const added = [];
+
+  for (const cand of newCandidates) {
+    if (!cand?.trackId) continue;
+    const key = String(cand.trackId);
+    if (!byId.has(key)) {
+      byId.set(key, cand);
+      added.push(cand);
+    }
+  }
+
+  // Place newly discovered candidates right at the front so the user sees them immediately
+  const merged = [...added, ...existing];
+  const now = Date.now();
+  stmtUpdateCandidates.run(JSON.stringify(merged), now, String(playlistId), Number(position));
+
+  let selected = JSON.parse(row.selected_json);
+  if (selectTrackId !== null) {
+    const chosen = merged.find((c) => String(c.trackId) === String(selectTrackId));
+    if (chosen) {
+      stmtSelectCandidate.run(
+        String(chosen.trackId),
+        JSON.stringify(chosen),
+        1,
+        now,
+        String(playlistId),
+        Number(position)
+      );
+      selected = chosen;
+    }
+  }
+
+  return { addedCount: added.length, candidates: merged, selected };
+}
 
 const stmtSelectCandidate = db.prepare(`
   UPDATE playlist_tracks
@@ -353,6 +482,91 @@ export function bulkApplyBucket(playlistId, bucket, mode) {
     );
     updated++;
   }
+  return updated;
+}
+
+const stmtSetExcluded = db.prepare(`
+  UPDATE playlist_tracks
+  SET excluded = ?, updated_at = ?
+  WHERE playlist_id = ? AND position = ?
+`);
+
+export function setTrackExcluded(playlistId, position, excluded) {
+  const row = stmtGetTrackAtPos.get(String(playlistId), Number(position));
+  if (!row) return null;
+  stmtSetExcluded.run(excluded ? 1 : 0, Date.now(), String(playlistId), Number(position));
+  return { position: Number(position), excluded: Boolean(excluded) };
+}
+
+export function bulkSetExcluded(playlistId, positions = [], excluded = true) {
+  let updated = 0;
+  const now = Date.now();
+  for (const pos of positions) {
+    const res = stmtSetExcluded.run(excluded ? 1 : 0, now, String(playlistId), Number(pos));
+    if (res.changes > 0) updated++;
+  }
+  return updated;
+}
+
+function normAlbumKey(str) {
+  return String(str || '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/&/g, ' and ')
+    .replace(/['’`]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+export function bulkRepairStaleTracks(playlistId, mode = 'same_album') {
+  const tracks = getPlaylistTracks(playlistId);
+  let updated = 0;
+  const now = Date.now();
+
+  for (const t of tracks) {
+    if (t.excluded) continue;
+    if (t.selected?.readable !== false) continue;
+
+    const playableAlts = (t.candidates || []).filter(
+      (c) =>
+        String(c.trackId) !== String(t.selectedTrackId) &&
+        c.readable !== false &&
+        !c.isNegativeId &&
+        !c.variantMismatch &&
+        (c.durationDiff === undefined || c.durationDiff <= 15) &&
+        !c.flags?.isCompilation
+    );
+    if (playableAlts.length === 0) continue;
+
+    let target = null;
+    if (mode === 'same_album') {
+      const curKey = normAlbumKey(t.selected?.album?.title);
+      const curRemaster = Boolean(t.selected?.flags?.isRemaster);
+      const curDeluxe = Boolean(t.selected?.flags?.isDeluxe);
+      target =
+        playableAlts.find(
+          (c) =>
+            normAlbumKey(c.album?.title) === curKey &&
+            Boolean(c.flags?.isRemaster) === curRemaster &&
+            Boolean(c.flags?.isDeluxe) === curDeluxe
+        ) || null;
+    } else {
+      target = playableAlts.find((c) => c.flags?.isStudioAlbum) || playableAlts[0];
+    }
+
+    if (!target) continue;
+    stmtSelectCandidate.run(
+      String(target.trackId),
+      JSON.stringify(target),
+      1,
+      now,
+      String(playlistId),
+      t.position
+    );
+    updated++;
+  }
+
   return updated;
 }
 
