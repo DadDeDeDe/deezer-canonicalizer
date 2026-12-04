@@ -1,8 +1,8 @@
 import React, { useMemo, useState } from 'react';
-import { AlertTriangle, Check, Copy, Download, ExternalLink, ShieldAlert, X } from 'lucide-react';
+import { AlertTriangle, Check, Copy, Download, ExternalLink, SearchCheck, ShieldAlert, X } from 'lucide-react';
 import { analyzeDuplicates } from '../../../shared/duplicates.mjs';
 
-export default function ExportModal({ playlist, tracks, onClose, onJumpToTab }) {
+export default function ExportModal({ playlist, tracks, onClose, onJumpToTab, onOpenVerify }) {
   const [copiedId, setCopiedId] = useState(null);
 
   const activeTracks = useMemo(() => tracks.filter((t) => !t.excluded), [tracks]);
@@ -280,6 +280,19 @@ export default function ExportModal({ playlist, tracks, onClose, onJumpToTab }) 
         </div>
 
         <div className="modal-footer">
+          {onOpenVerify && (
+            <button
+              type="button"
+              className="btn btn-green"
+              style={{ marginRight: 'auto' }}
+              onClick={() => {
+                onClose();
+                onOpenVerify();
+              }}
+            >
+              <SearchCheck size={15} /> Done Importing? Verify in Deezer
+            </button>
+          )}
           <button className="btn btn-secondary" onClick={onClose}>
             Close
           </button>

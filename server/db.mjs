@@ -84,6 +84,10 @@ const trackCols = db.prepare('PRAGMA table_info(playlist_tracks)').all();
 if (!trackCols.some((c) => c.name === 'excluded')) {
   db.exec('ALTER TABLE playlist_tracks ADD COLUMN excluded INTEGER NOT NULL DEFAULT 0');
 }
+const playlistCols = db.prepare('PRAGMA table_info(playlists)').all();
+if (!playlistCols.some((c) => c.name === 'last_verified_url')) {
+  db.exec('ALTER TABLE playlists ADD COLUMN last_verified_url TEXT');
+}
 
 // ---- HTTP Cache ----
 const stmtGetHttp = db.prepare('SELECT payload FROM http_cache WHERE cache_key = ?');
@@ -206,7 +210,7 @@ const stmtListPlaylists = db.prepare(`
   SELECT
     p.id, p.source_url, p.title, p.creator, p.picture_medium, p.link,
     p.total_tracks, p.scan_limit, p.status, p.processed_count, p.last_error,
-    p.created_at, p.updated_at,
+    p.last_verified_url, p.created_at, p.updated_at,
     (SELECT COUNT(*) FROM playlist_tracks t WHERE t.playlist_id = p.id) AS scanned_tracks,
     (SELECT COUNT(*) FROM playlist_tracks t WHERE t.playlist_id = p.id AND t.bucket = 'auto_swap') AS auto_swap_count,
     (SELECT COUNT(*) FROM playlist_tracks t WHERE t.playlist_id = p.id AND t.bucket = 'needs_review') AS needs_review_count,
@@ -226,12 +230,22 @@ const stmtGetPlaylist = db.prepare(`
   SELECT
     id, source_url, title, creator, picture_medium, link,
     total_tracks, scan_limit, status, processed_count, last_error,
-    created_at, updated_at
+    last_verified_url, created_at, updated_at
   FROM playlists WHERE id = ?
 `);
 
 export function getPlaylist(id) {
   return stmtGetPlaylist.get(String(id)) || null;
+}
+
+const stmtSetVerifiedUrl = db.prepare(`
+  UPDATE playlists
+  SET last_verified_url = ?, updated_at = ?
+  WHERE id = ?
+`);
+
+export function setPlaylistVerifiedUrl(id, url) {
+  stmtSetVerifiedUrl.run(String(url || ''), Date.now(), String(id));
 }
 
 const stmtGetPlaylistBackup = db.prepare('SELECT raw_backup_json FROM playlists WHERE id = ?');

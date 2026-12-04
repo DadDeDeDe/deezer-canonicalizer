@@ -13,6 +13,7 @@ import {
   Play,
   RotateCcw,
   Search,
+  SearchCheck,
   Settings,
   Sparkles,
   Trash2,
@@ -25,6 +26,7 @@ import TrackRow from './components/TrackRow.jsx';
 import ExportModal from './components/ExportModal.jsx';
 import SettingsModal from './components/SettingsModal.jsx';
 import CoverLightbox from './components/CoverLightbox.jsx';
+import VerifyImportModal from './components/VerifyImportModal.jsx';
 
 export default function App() {
   const [playlists, setPlaylists] = useState([]);
@@ -44,6 +46,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState('needs_review');
   const [searchQuery, setSearchQuery] = useState('');
   const [showExport, setShowExport] = useState(false);
+  const [showVerify, setShowVerify] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [lightbox, setLightbox] = useState(null);
 
@@ -817,6 +820,16 @@ export default function App() {
                     </button>
                   )}
 
+                  {!isScanning && tracks.length > 0 && (
+                    <button
+                      className="btn btn-secondary"
+                      onClick={() => setShowVerify(true)}
+                      title="Compare your newly imported Soundiiz playlist against your exported track list"
+                    >
+                      <SearchCheck size={14} /> Verify Import
+                    </button>
+                  )}
+
                   <button
                     className="btn btn-primary"
                     disabled={tracks.length === 0}
@@ -1161,6 +1174,18 @@ export default function App() {
           tracks={tracks}
           onClose={() => setShowExport(false)}
           onJumpToTab={(tab) => setActiveTab(tab)}
+          onOpenVerify={() => setShowVerify(true)}
+        />
+      )}
+
+      {showVerify && activePlaylist && (
+        <VerifyImportModal
+          playlist={activePlaylist}
+          onVerified={(verifiedUrl) => {
+            setActivePlaylist((prev) => (prev ? { ...prev, last_verified_url: verifiedUrl } : prev));
+            refreshPlaylists();
+          }}
+          onClose={() => setShowVerify(false)}
         />
       )}
 

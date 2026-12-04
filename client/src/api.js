@@ -33,6 +33,11 @@ export const api = {
     apiFetch(`/api/playlists/${encodeURIComponent(id)}/rerun-ai`, { method: 'POST' }),
   reapplyRules: (id) =>
     apiFetch(`/api/playlists/${encodeURIComponent(id)}/reapply-rules`, { method: 'POST' }),
+  verifyImport: (id, urlOrId) =>
+    apiFetch(`/api/playlists/${encodeURIComponent(id)}/verify-import`, {
+      method: 'POST',
+      body: JSON.stringify({ urlOrId }),
+    }),
   deletePlaylist: (id) =>
     apiFetch(`/api/playlists/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   selectCandidate: (playlistId, position, trackId) =>

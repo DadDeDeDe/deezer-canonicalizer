@@ -37,6 +37,7 @@ import {
 } from './matcher.mjs';
 import { DEFAULT_MODELS, getActiveAiConfig } from './ai-resolver.mjs';
 import { DEFAULT_RULES, getActiveRules, saveRules } from './rules.mjs';
+import { verifyImportedPlaylist } from './verifier.mjs';
 import { analyzeDuplicates } from '../shared/duplicates.mjs';
 
 // Load optional .env file without extra dependencies
@@ -314,6 +315,12 @@ const server = http.createServer(async (req, res) => {
       if (method === 'POST' && subpath === 'reapply-rules') {
         const result = reapplyRulesToPlaylist(playlistId);
         return sendJson(res, 200, result);
+      }
+
+      if (method === 'POST' && subpath === 'verify-import') {
+        const body = await readJsonBody(req);
+        const result = await verifyImportedPlaylist(playlistId, body.urlOrId);
+        return sendJson(res, 200, { ok: true, ...result });
       }
 
       if (method === 'POST' && subpath === 'bulk') {
